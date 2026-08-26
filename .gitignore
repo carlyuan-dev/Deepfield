@@ -3,6 +3,8 @@ out/
 release/
 dist/
 coverage/
+test-results/
+playwright-report/
 *.log
 *.tsbuildinfo
 /AGENTS.md
