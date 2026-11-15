@@ -51,7 +51,9 @@
       "@deepfield/capability-sdk/model-observation": ["./packages/capability-sdk/src/model-observation.ts"],
       "@deepfield/retrieval": ["./packages/retrieval/src/index.ts"],
       "@deepfield/retrieval/output-contracts": ["./packages/retrieval/src/output-contracts.ts"],
-      "@deepfield/retrieval/search-provider": ["./packages/retrieval/src/search-provider.ts"]
+      "@deepfield/retrieval/search-provider": ["./packages/retrieval/src/search-provider.ts"],
+      "@deepfield/base/execution": ["./packages/base/src/execution/index.ts"],
+      "@deepfield/base/execution/runtime": ["./packages/base/src/execution/runtime.ts"]
     }
   },
   "include": [

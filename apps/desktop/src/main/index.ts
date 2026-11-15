@@ -1,3 +1,13 @@
+import { bindCodingRequest } from "./coding/request-binding.js";
+import { pruneStoppedExecutionScratch } from './coding/storage-maintenance.js';
+import { withRuntimeLease } from './execution/runtime-lease.js';
+import { CodingApplyAuthorization } from './coding/apply-authorization.js';
+import { codingTurnLifecycle } from "./coding/turn-lifecycle.js";
+import { CodingAuthorization } from "./coding/authorization.js";
+import { openCodingExecution } from "./coding/execution-task.js";
+import { ExecutionRuntimeManager } from "./execution/runtime-manager.js";
+import { CodingWorkspaceHost } from "./coding/workspace-host.js";
+import { registerCodingIpc } from "./coding/ipc.js";
 import { createSqliteMemory } from "@deepfield/base/memory/sqlite";
 import { ChatMemoryHost } from "./memory/host.js";
 import { memoryPolicyDefinition } from "./memory/policy.js";
@@ -62,6 +72,10 @@ if (process.platform === "darwin" && process.env.DEEPFIELD_E2E === "1" && proces
   app.setActivationPolicy("prohibited");
 }
 
+let codingHost: CodingWorkspaceHost | undefined;
+let codingAuthorization: CodingAuthorization | undefined;
+let codingApply: CodingApplyAuthorization | undefined;
+let executionRuntime: ExecutionRuntimeManager | undefined;
 let memoryHost: ChatMemoryHost | undefined;
 let mainWindow: BrowserWindow | undefined;
 let agentRuntime: AgentWorkerRuntime | undefined;
@@ -99,6 +113,23 @@ function startAgentWorker(
   });
   let runtimeRef!: AgentWorkerRuntime;
   const host = createToolWorkerHost({
+    coding: { prepareApply:async(id,toolCallId)=>{
+      if(!codingHost||!codingApply||!interactionHost)throw new Error("coding_unavailable");
+      const {conversationId}=codingHost.owner(id);
+      return codingApply.request(interactionHost.coordinator,{conversationId,requestId:id,toolCallId},()=>codingHost!.assertActive(id));
+    }, prepare: async (id, toolCallId) => {
+      if (!codingHost || !codingAuthorization || !executionRuntime || !interactionHost) throw new Error("coding_unavailable");
+      const { conversationId, workspace } = codingHost.owner(id);
+      try { await codingHost.checkExecutionImport(id); }
+      catch (error) {
+        if (error instanceof Error && error.message === "execution_import_limit") return { status: "unavailable", message: "代码执行支持最多 1,000 个源码文件、合计 8 MiB、单文件 1 MiB，文件与父目录合计最多 8,192 条。当前目录仍可只读分析，请选择额度内的项目后再执行。" };
+        throw error;
+      }
+      try { await executionRuntime.prepare(); }
+      catch { return { status: "unavailable", message: "代码执行环境尚未就绪。当前仍可读取项目文件；需要使用带执行组件的 macOS 26 Apple Silicon 应用包。" }; }
+      codingHost.assertActive(id);
+      return codingAuthorization.request(interactionHost.coordinator, { conversationId, requestId: id, toolCallId }, workspace, () => codingHost!.assertActive(id));
+    }, assertActive: id => { if (!codingHost) throw new Error("coding_unavailable"); codingHost.assertActive(id); }, call: (id, command, toolCallId) => codingHost?.call(id, command, toolCallId) ?? Promise.reject(new Error("coding_unavailable")) },
     collaboration: { save: async (requestId, state) => {
       if (!appRuntime) throw new Error("chat_unavailable");
       await appRuntime.chatService.saveCollaboration(requestId, state);
@@ -227,21 +258,41 @@ void app.whenReady().then(async () => {
     // without leaking the underlying error to the renderer.
     mainSkillCatalog = undefined;
   }
+  codingHost = new CodingWorkspaceHost(join(userDataRoot, "coding-workspaces"), [userDataRoot], id => !!repositories.conversations.getById(id as import("@deepfield/contracts").ConversationId));
+  try { await codingHost.initialize(); }
+  catch { codingHost = undefined; console.warn("[coding] storage_initialization_failed"); }
+  try { await pruneStoppedExecutionScratch(join(userDataRoot, "coding-executions")); }
+  catch { console.warn("[coding] execution_cleanup_failed"); }
+  if (codingHost) {
+    codingAuthorization = new CodingAuthorization(id => codingHost?.get(id) ?? null);
+    interactionHost.registerAdapter("coding.scope", codingAuthorization.adapter);
+    codingApply = new CodingApplyAuthorization(codingHost,join(app.isPackaged ? join(process.resourcesPath,"execution") : join(app.getAppPath(),"out","execution"),"DeepfieldCodingApply"),join(userDataRoot,"coding-apply"),receiptId=>{
+      const item=repositories.chatInteractions.listRecoverable().find(item=>item.receiptId===receiptId);
+      return item?.payload.kind==='approval'?item.payload.operation:undefined;
+    });
+    interactionHost.registerAdapter("coding.apply",codingApply.adapter);
+    executionRuntime = new ExecutionRuntimeManager(app.isPackaged ? join(process.resourcesPath, "execution") : join(app.getAppPath(), "out", "execution"), join(userDataRoot, "execution-runtime"));
+  }
   appRuntime = createApplicationRuntime({
     ...(memoryHost ? { memory: memoryHost } : {}),
     interactions: interactionHost.coordinator,
     respondToInteraction: (conversationId, command, messageId) => interactionHost!.respond(conversationId, command, "user_message", messageId),
     respondToTask: (conversationId, command, messageId) => interactionHost!.respondToTask(conversationId, command, messageId),
     classifyInteractionResponse: (pending, content, requestId) => interactionHost!.classifyResponse(pending, content, requestId, interactionClassifier),
-    onUserMessage: conversationId => interactionHost!.revokeTask(conversationId),
-    onTaskStopped: conversationId => interactionHost!.revokeTask(conversationId),
+    onUserMessage: conversationId => { codingAuthorization?.clearUnusedGrant(conversationId); interactionHost!.revokeTask(conversationId); },
+    onTaskStopped: conversationId => { codingAuthorization?.clearUnusedGrant(conversationId); interactionHost!.revokeTask(conversationId); },
     taskScope: conversationId => interactionHost!.taskScope(conversationId),
     onDispose: () => interactionHost?.dispose(),
     repositories,
     profiles,
     capabilityDirectory: () => chatHost?.directory() ?? [],
     capabilityHelp: () => chatHost?.helpDirectory() ?? [],
-    helpTools: webSearch => availableChatTools(webSearch, !!memoryHost),
+    helpTools: (webSearch, conversationId) => [...availableChatTools(webSearch, !!memoryHost),
+      ...(conversationId && codingHost?.get(conversationId) ? [
+        { name: "读取项目文件", description: "读取所选工作目录的文本文件" },
+        { name: "浏览项目目录", description: "列出所选工作目录的文件" },
+        { name: "搜索项目文本", description: "查找项目内的文字和代码位置" },
+      ] : [])],
     onRequestStarted: (requestId, conversationId, prompt, restoredKeys) => { chatHost?.begin(requestId, conversationId, prompt, restoredKeys); interactionHost?.begin(requestId, conversationId); },
     onRequestFinished: requestId => { chatHost?.end(requestId); interactionHost?.end(requestId); },
     onAnalysisChanged: conversationId => chatHost?.announce(conversationId),
@@ -251,6 +302,7 @@ void app.whenReady().then(async () => {
       cancel: (requestId, taskId) => {
         const client = agentRuntime?.client;
         if (!client) throw new Error("agent worker is not available");
+        if (!taskId) codingHost?.cancel(requestId);
         client.cancel(requestId, taskId);
       },
       send: (request) => {
@@ -258,7 +310,28 @@ void app.whenReady().then(async () => {
         if (!client) {
           throw new Error("agent worker is not available");
         }
-        return client.send(request);
+        return (async function* () {
+          let delegatedCleanup = false;
+          try {
+            const selected = codingHost?.get(request.context.conversationId);
+            const editable = selected && codingAuthorization?.take(request.context.conversationId, selected.workspaceId);
+            const coding = await codingHost?.begin(request.requestId, request.context.conversationId,
+              editable && executionRuntime ? async (snapshot, signal) => {
+                signal.throwIfAborted();
+                return withRuntimeLease(await executionRuntime!.acquire(), runtime => openCodingExecution({ snapshot, signal,
+                  runtime: { ...runtime, storage: join(userDataRoot, "coding-executions") },
+                }));
+              } : undefined);
+            const boundRequest = bindCodingRequest(request, coding);
+            delegatedCleanup = true;
+            yield* codingTurnLifecycle(() => client.send(boundRequest), async successful => {
+              if (!successful) codingHost?.cancel(request.requestId);
+              await codingHost?.end(request.requestId);
+            });
+          } finally {
+            if (!delegatedCleanup) { codingHost?.cancel(request.requestId); await codingHost?.end(request.requestId); }
+          }
+        })();
       },
     },
     titleGenerator: configuredLlm,
@@ -305,9 +378,18 @@ void app.whenReady().then(async () => {
     setImmediate(() => app.quit());
   });
   protocol.handle("deepfield-capability", createCapabilityResourceHandler(() => capabilityRuntime?.readyEntries().map(entry => ({ id: entry.manifest.id, root: entry.root, state: "ready" })) ?? []));
+  const disposeCoding = registerCodingIpc(ipcMainAdapter, () => codingHost, async () => {
+    const result = await dialog.showOpenDialog({ title: "选择工作目录", message: "相关源码将按需发送给当前模型。编辑和测试在隔离副本中进行，确认应用后才写回原目录。", properties: ["openDirectory"] });
+    return result.canceled ? undefined : result.filePaths[0];
+  },async(conversationId,taskId,revision)=>{
+    if(!codingHost||!codingApply||!interactionHost)throw new Error("coding_unavailable");
+    codingHost.assertIdle(conversationId);
+    const candidate=codingHost.candidate(conversationId,taskId);
+    await codingApply.request(interactionHost.coordinator,{conversationId,requestId:candidate.requestId,toolCallId:`apply-${taskId}`},()=>codingHost!.assertIdle(conversationId),{taskId,revision});
+  }, () => executionRuntime);
   const disposeMemory = registerMemoryIpc(ipcMainAdapter, () => memoryHost);
   const disposeApp = registerIpcHandlers({
-    beforeConversationDelete: conversationId => interactionHost!.releaseConversation(conversationId),
+    beforeConversationDelete: async conversationId => { codingAuthorization?.revoke(conversationId); await codingHost?.forget(conversationId); await interactionHost!.releaseConversation(conversationId); },
     capabilities,
     onConfigurationChanged: () => { for (const listener of configurationListeners) listener(); for (const event of repositories.chatInteractions.pendingEvents()) appRuntime?.chatService.interactionChanged(event.conversationId); },
     usage: usageRuntime.query,
@@ -319,7 +401,7 @@ void app.whenReady().then(async () => {
     chat: appRuntime.chatService,
   });
 
-  ipcDispose = () => { disposeMemory(); disposeInteractions(); disposeChatCapability(); disposeNavigation(); disposeManagement(); disposeApp(); protocol.unhandle("deepfield-capability"); };
+  ipcDispose = () => { disposeCoding(); disposeMemory(); disposeInteractions(); disposeChatCapability(); disposeNavigation(); disposeManagement(); disposeApp(); protocol.unhandle("deepfield-capability"); };
   mainWindow = createWindow();
 
   app.on("activate", () => {
@@ -345,6 +427,7 @@ app.on("before-quit", (event) => {
       memoryHost?.dispose(); memoryHost = undefined;
       ipcDispose?.(); ipcDispose = undefined;
       void (async () => {
+        await codingHost?.dispose();
         await capabilityRuntime?.dispose();
         // Pass the current Worker into the bounded shutdown orchestration so
         // an unacknowledged flush remains visible even if it exits meanwhile.

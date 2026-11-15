@@ -32,6 +32,8 @@ export interface PiRunOptions {
   maxAgentTurns: number;
   handoff?: AgentHandoff;
   getModelFailure?: PiSession["getModelFailure"];
+  /** Trusted scenario receipt; acceptance still requires a sole, successful tool call. */
+  getAcceptedToolCompletion?: () => { toolCallId: string; text: string } | undefined;
 }
 
 export type PiRunResult = { status: "completed"; text: string } | { status: "handed_off" };
@@ -54,6 +56,8 @@ export function createPiAgentRun(
   let failed = false;
   let messages: AgentMessage[] = [];
   let runSignal: AbortSignal | undefined;
+  const admittedCalls = new Map<string, string>();
+  const successfulCalls = new Map<string, string>();
   // Preserve actual tool objects, so a hook cannot replace an admitted implementation.
   const admitted = new Map((options.initialState?.tools ?? []).map(tool => [tool.name, tool]));
   const narrowTools = (tools: NonNullable<AgentOptions["initialState"]>["tools"]) => {
@@ -81,6 +85,7 @@ export function createPiAgentRun(
       if (finalTurn || !admitted.has(context.toolCall.name)) {
         return { block: true, reason: "tool_unavailable", terminate: true };
       }
+      if (!decision?.block) admittedCalls.set(context.toolCall.id, context.toolCall.name);
       return decision;
     },
     prepareNextTurnWithContext: async (context, signal) => {
@@ -102,6 +107,10 @@ export function createPiAgentRun(
   });
   const observe = (event: AgentEvent) => {
     if (event.type === "agent_start") started = true;
+    if (event.type === "tool_execution_end") {
+      successfulCalls.delete(event.toolCallId);
+      if (!event.isError && admittedCalls.get(event.toolCallId) === event.toolName) successfulCalls.set(event.toolCallId, event.toolName);
+    }
     if (event.type === "message_end" && event.message.role === "assistant") failed ||= hasProviderFailure([event.message]);
     if (event.type === "agent_end") { ended = true; messages = event.messages; failed ||= hasProviderFailure(messages); }
   };
@@ -130,6 +139,19 @@ export function createPiAgentRun(
       if (!started || !ended) throw new PiAgentError("incomplete_lifecycle", "agent finished without a complete start/end sequence");
       if (limits.handoff?.isRequested()) return { status: "handed_off" };
       const last = [...messages].reverse().find(message => message.role === "assistant");
+      const completion = limits.getAcceptedToolCompletion?.();
+      if (completion && last?.role === "assistant") {
+        const calls = last.content.filter(part => part.type === "toolCall");
+        const call = calls.length === 1 ? calls[0] : undefined;
+        const results = messages.slice(messages.lastIndexOf(last) + 1).filter(message => message.role === "toolResult");
+        if (call?.id === completion.toolCallId && successfulCalls.get(call.id) === call.name &&
+            results.length === 1 && results[0]?.role === "toolResult" && results[0].toolCallId === call.id &&
+            results[0].toolName === call.name && !results[0].isError) {
+          const answer = validateFinalAnswer(completion.text, prompt, false);
+          if (!answer.ok) throw new PiAgentError(answer.code, "agent finished without a final answer");
+          return { status: "completed", text: answer.text };
+        }
+      }
       const answer = validateFinalAnswer(finalToolFreeAnswer(messages), prompt, last !== undefined && hasToolCalls(last));
       if (!answer.ok) throw new PiAgentError(answer.code, "agent finished without a final answer");
       return { status: "completed", text: answer.text };

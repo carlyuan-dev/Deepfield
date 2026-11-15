@@ -13,7 +13,7 @@ export function createPiFeatureCatalogTool(request: AgentWorkerRequest, runtime:
     parameters: Type.Object({}, { additionalProperties: false }),
     async execute(_toolCallId, _args, signal) {
       if (signal?.aborted) throw new Error("feature catalog call aborted");
-      const text = renderChatHelp([...chatToolDirectory(runtime, request.toolAccess.network === "enabled"), ...(request.context.memory ? memoryToolDirectory : []), ...additionalTools],
+      const text = renderChatHelp([...chatToolDirectory(runtime, request.toolAccess.network === "enabled", request.context.coding ? { chatRequestId: request.requestId, editable: request.context.coding.editable === true } : undefined), ...(request.context.memory ? memoryToolDirectory : []), ...additionalTools],
         request.context.capabilityHelp ?? []);
       return { content: [{ type: "text", text }], details: {} };
     },

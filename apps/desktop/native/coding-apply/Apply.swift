@@ -1,0 +1,560 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+// Source-side operations resolve complete relative paths beneath the pinned
+// root in the kernel. No realpath/check-then-write fallback is permitted.
+// https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c
+let openBoundary = O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC
+let renameBoundary = UInt32(RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)
+let atBoundary = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH
+let maxFile = 1024 * 1024
+
+struct Failure: Error { let code: String; init(_ code: String) { self.code = code } }
+func checked(_ result: Int32, _ code: String) throws { if result < 0 { throw Failure(code) } }
+func digest(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+func identity(_ fd: Int32) throws -> stat { var value = stat(); try checked(fstat(fd, &value), "identity_unavailable"); return value }
+func same(_ left: stat, _ right: stat) -> Bool { left.st_dev == right.st_dev && left.st_ino == right.st_ino }
+func pathOf(_ fd: Int32) throws -> String {
+    var value = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    try checked(fcntl(fd, F_GETPATH, &value), "identity_unavailable")
+    return String(cString: value)
+}
+func sync(_ fd: Int32, full: Bool = false) throws {
+    try checked(fsync(fd), "journal_io")
+    if full { try checked(fcntl(fd, F_FULLFSYNC), "journal_io") }
+}
+func writeAll(_ fd: Int32, _ data: Data) throws {
+    try data.withUnsafeBytes { bytes in
+        var offset = 0
+        while offset < bytes.count {
+            let written = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+            if written < 0 && errno == EINTR { continue }
+            guard written > 0 else { throw Failure("write_io") }
+            offset += written
+        }
+    }
+}
+func readAll(_ fd: Int32, limit: Int) throws -> Data {
+    var output = Data(); var buffer = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let count = Darwin.read(fd, &buffer, min(buffer.count, limit + 1 - output.count))
+        if count < 0 && errno == EINTR { continue }
+        if count < 0 { throw Failure("read_io") }
+        if count == 0 { return output }
+        output.append(contentsOf: buffer.prefix(count))
+        if output.count > limit { throw Failure("file_limit") }
+    }
+}
+func readFrame(_ fd: Int32, limit: Int) throws -> Data {
+    var output = Data(); var buffer = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let count = Darwin.read(fd, &buffer, min(buffer.count, limit + 1 - output.count))
+        if count < 0 && errno == EINTR { continue }
+        guard count > 0 else { throw Failure("owner_lost") }
+        output.append(contentsOf: buffer.prefix(count))
+        if let newline = output.firstIndex(of: 10) {
+            guard newline == output.endIndex - 1, output.count <= limit else { throw Failure("invalid_request") }
+            output.removeLast(); return output
+        }
+        guard output.count < limit else { throw Failure("invalid_request") }
+    }
+}
+func plainFile(_ info: stat) throws {
+    guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+          info.st_size >= 0, info.st_size <= maxFile, info.st_mode & 0o7000 == 0,
+          info.st_flags == 0 else { throw Failure("unsupported_file") }
+}
+func regularBytes(_ fd: Int32) throws -> Data {
+    let before = try identity(fd); try plainFile(before)
+    try checked(Int32(lseek(fd, 0, SEEK_SET)), "read_io")
+    let data = try readAll(fd, limit: maxFile)
+    let after = try identity(fd)
+    guard same(before, after), before.st_size == after.st_size,
+          before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+          before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+          data.count == before.st_size else { throw Failure("source_changed") }
+    return data
+}
+func beneath(_ root: Int32, _ path: String, _ flags: Int32 = O_RDONLY | O_NONBLOCK) throws -> Int32 {
+    let fd = openat(root, path, flags | openBoundary)
+    if fd < 0 { throw Failure(errno == ENOENT ? "not_found" : "unsafe_path") }
+    return fd
+}
+func filesystem(_ fd: Int32) throws {
+    var info = statfs(); try checked(fstatfs(fd, &info), "unsupported_filesystem")
+    let name = withUnsafeBytes(of: &info.f_fstypename) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
+    guard name == "apfs" else { throw Failure("unsupported_filesystem") }
+}
+
+func probe(_ path: String) throws {
+    let root = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    guard root >= 0 else { throw Failure("unsafe_storage") }; defer { close(root) }
+    try filesystem(root)
+    let prefix = ".apply-probe-" + UUID().uuidString
+    let a = prefix + "-a", b = prefix + "-b"
+    let first = openat(root, a, O_WRONLY | O_CREAT | O_EXCL | openBoundary, 0o600)
+    guard first >= 0 else { throw Failure("unsupported_boundary") }; close(first)
+    let second = openat(root, b, O_WRONLY | O_CREAT | O_EXCL | openBoundary, 0o600)
+    guard second >= 0 else { throw Failure("unsupported_boundary") }; close(second)
+    defer { _ = unlinkat(root, a, atBoundary); _ = unlinkat(root, b, atBoundary) }
+    try checked(renameatx_np(root, a, root, b, UInt32(RENAME_SWAP) | renameBoundary), "unsupported_boundary")
+    try checked(unlinkat(root, a, atBoundary), "unsupported_boundary")
+    try checked(renameatx_np(root, b, root, a, UInt32(RENAME_EXCL) | renameBoundary), "unsupported_boundary")
+}
+
+struct Change: Codable {
+    let path: String; let kind: String
+    let beforeHash: String?; let afterHash: String?
+    let beforeBytes: Int; let mode: UInt16; let afterBase64: String?
+    enum CodingKeys: String, CodingKey { case path, kind, beforeHash, afterHash, beforeBytes, mode, afterBase64 }
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.container(keyedBy: CodingKeys.self)
+        try value.encode(path, forKey: .path); try value.encode(kind, forKey: .kind)
+        try value.encodeIfPresent(beforeHash, forKey: .beforeHash); try value.encodeIfPresent(afterHash, forKey: .afterHash)
+        try value.encode(beforeBytes, forKey: .beforeBytes); try value.encode(mode, forKey: .mode)
+        // A recovery journal contains facts, not a replayable write payload.
+    }
+}
+struct Pause: Codable { let phase: String; let index: Int? }
+struct Request: Decodable {
+    let version: Int; let action: String; let operationId: String
+    let fingerprint: String; let revision: String
+    let sourcePath: String; let sourceDevice: UInt64; let sourceInode: UInt64
+    let storagePath: String; let changes: [Change]?; let testPause: Pause?
+}
+struct FileState: Codable {
+    let change: Change
+    var state = "pending"; var error: String?
+    var stage: String?; var backup: String?
+    var baselineBackup: String?
+    var candidateInode: UInt64?; var originalInode: UInt64?
+    var originalGroup: UInt32?
+    var targetMode: UInt16?
+}
+struct DirectoryState: Codable {
+    let path: String; let stage: String
+    var state = "intent"; var inode: UInt64?
+}
+struct ParentIdentity: Codable { let path: String; let inode: UInt64 }
+struct Journal: Codable {
+    let version: Int; let operationId: String; let fingerprint: String; let revision: String
+    let sourcePath: String; let sourceDevice: UInt64; let sourceInode: UInt64
+    var status = "in_progress"; var error: String?
+    var files: [FileState]; var directories: [DirectoryState] = []
+    var parents: [ParentIdentity] = []
+}
+let protectedNames: Set<String> = [".git", ".hg", ".svn", ".ssh", ".aws", ".azure", ".gnupg", ".config", ".codex", ".claude", ".gemini", ".kube", ".docker", ".npmrc", ".pypirc", ".netrc", ".envrc", ".gitconfig", ".git-credentials", ".ds_store", "secrets.json", "deepfield.sqlite", "deepfield.sqlite-wal", "deepfield.sqlite-shm", "trace.sqlite", "trace.sqlite-wal", "trace.sqlite-shm", "trace-content.sqlite", "trace-content.sqlite-wal", "trace-content.sqlite-shm", "node_modules", ".venv", "venv", ".pnpm-store"]
+func protected(_ name: String) -> Bool {
+    let value = name.lowercased()
+    return protectedNames.contains(value) || value == ".env" || value.hasPrefix(".env.") || value.hasPrefix(".deepfield-apply-") || [".pem", ".key", ".p12", ".pfx"].contains(where: value.hasSuffix)
+}
+func relativePath(_ value: String, protect: Bool = true) throws {
+    let parts = value.split(separator: "/", omittingEmptySubsequences: false)
+    guard !value.isEmpty, value.utf8.count <= 4096, parts.count <= 128,
+          !value.contains("\\"), !value.contains(":"),
+          !value.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }),
+          !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.utf8.count > 255 || $0.hasSuffix(".") || $0.hasSuffix(" ") || (protect && protected(String($0))) }) else { throw Failure("unsafe_path") }
+}
+func hashValid(_ value: String) -> Bool { value.count == 64 && value.allSatisfy { "0123456789abcdef".contains($0) } }
+func emit(_ value: [String: Any]) throws {
+    var data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
+    data.append(10); try FileHandle.standardOutput.write(contentsOf: data)
+}
+func durableObject(_ root: Int32, _ path: String, _ data: Data, mode: mode_t = 0o400) throws {
+    let fd = openat(root, path, O_WRONLY | O_CREAT | O_EXCL | openBoundary, mode)
+    guard fd >= 0 else { throw Failure("journal_io") }; defer { close(fd) }
+    try writeAll(fd, data); try sync(fd, full: true); try sync(root)
+}
+func metadataSupported(_ fd: Int32, replacing: Bool = true) throws {
+    // Ordinary text/mode preservation is the first Apply contract. Dropping a
+    // source ACL or security xattr during replacement would widen permissions.
+    if replacing { guard flistxattr(fd, nil, 0, 0) == 0 else { throw Failure("unsupported_metadata") } }
+    guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else {
+        if errno == ENOENT { return }
+        throw Failure("unsupported_metadata")
+    }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    var entry: acl_entry_t?
+    if acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry) == 0 { throw Failure("unsupported_metadata") }
+}
+
+final class ApplyOwner {
+    let request: Request; let store: Int32; let prefix: String
+    let ownerPID = getppid()
+    var root: Int32 = -1; var rootInfo: stat?
+    var journal: Journal?
+    init(_ request: Request) throws {
+        self.request = request
+        guard request.version == 1, ["apply", "inspect"].contains(request.action),
+              request.operationId.count <= 128, !request.operationId.isEmpty,
+              request.operationId.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+              hashValid(request.fingerprint), hashValid(request.revision) else { throw Failure("invalid_request") }
+        store = open(request.storagePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard store >= 0 else { throw Failure("unsafe_storage") }
+        let info = try identity(store)
+        guard info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              try pathOf(store) == request.storagePath else { close(store); throw Failure("unsafe_storage") }
+        prefix = "op-" + digest(Data(request.operationId.utf8))
+        #if !DEEPFIELD_APPLY_TESTING
+        if request.testPause != nil { close(store); throw Failure("testing_unavailable") }
+        #endif
+    }
+    deinit { if root >= 0 { close(root) }; close(store) }
+    var journalName: String { prefix + ".json" }
+    func live() throws { guard getppid() == ownerPID else { throw Failure("owner_lost") } }
+    func checkpoint(_ phase: String, _ index: Int? = nil) throws {
+        try live()
+        var value: [String: Any] = ["kind":"checkpoint", "phase":phase]
+        if let index { value["index"] = index }
+        try emit(value)
+        #if DEEPFIELD_APPLY_TESTING
+        if let pause = request.testPause, pause.phase == phase && (pause.index == nil || pause.index == index) {
+            guard try readFrame(STDIN_FILENO, limit: 64) == Data("continue".utf8) else { throw Failure("owner_lost") }
+        }
+        #endif
+        try live()
+    }
+    func readObject(_ name: String, limit: Int = 8 * 1024 * 1024) throws -> Data? {
+        let fd = openat(store, name, O_RDONLY | O_NONBLOCK | openBoundary)
+        if fd < 0 { if errno == ENOENT { return nil }; throw Failure("journal_io") }
+        defer { close(fd) }
+        let info = try identity(fd)
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, info.st_size <= limit else { throw Failure("journal_invalid") }
+        return try readAll(fd, limit: limit)
+    }
+    func persist() throws {
+        guard let journal else { throw Failure("journal_invalid") }
+        let name = prefix + "-journal-" + UUID().uuidString
+        try durableObject(store, name, JSONEncoder().encode(journal), mode: 0o600)
+        try checked(renameatx_np(store, name, store, journalName, renameBoundary), "journal_io")
+        try sync(store)
+    }
+    func setActive() throws {
+        if let data = try readObject("active.json"), let active = try JSONSerialization.jsonObject(with: data) as? [String: Any], active["operationId"] as? String != request.operationId { throw Failure("recovery_required") }
+        let name = "active-" + UUID().uuidString
+        try durableObject(store, name, try JSONSerialization.data(withJSONObject: ["operationId":request.operationId]), mode: 0o600)
+        try checked(renameatx_np(store, name, store, "active.json", renameBoundary), "journal_io"); try sync(store)
+    }
+    func clearActiveIfKnown() throws {
+        guard let journal, !journal.files.contains(where: { $0.state == "unknown" || $0.state == "intent" }), !journal.directories.contains(where: { $0.state == "unknown" || $0.state == "intent" }) else { return }
+        if let data = try readObject("active.json"), let active = try JSONSerialization.jsonObject(with: data) as? [String: Any], active["operationId"] as? String == request.operationId {
+            if unlinkat(store, "active.json", atBoundary) < 0 && errno != ENOENT { throw Failure("journal_io") }
+            try sync(store)
+        }
+    }
+    func openRoot() throws {
+        guard request.sourcePath.hasPrefix("/"), request.sourcePath != "/",
+              !request.sourcePath.split(separator: "/").contains(where: { protected(String($0)) }) else { throw Failure("unsafe_source") }
+        root = open(request.sourcePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard root >= 0 else { throw Failure("source_identity_changed") }
+        let info = try identity(root)
+        guard UInt64(info.st_dev) == request.sourceDevice, UInt64(info.st_ino) == request.sourceInode,
+              try pathOf(root) == request.sourcePath else { throw Failure("source_identity_changed") }
+        guard info.st_dev == (try identity(store)).st_dev else { throw Failure("unsupported_backup_volume") }
+        try filesystem(root); try metadataSupported(root, replacing: false)
+        try checked(flock(root, LOCK_EX | LOCK_NB), "source_busy")
+        rootInfo = info
+    }
+    func rootCurrent() throws {
+        try live()
+        let current = open(request.sourcePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard current >= 0 else { throw Failure("source_identity_changed") }; defer { close(current) }
+        guard let info = rootInfo, same(info, try identity(current)), try pathOf(root) == request.sourcePath else { throw Failure("source_identity_changed") }
+    }
+    func file(_ path: String) throws -> (Data, stat)? {
+        let fd: Int32
+        do { fd = try beneath(root, path) }
+        catch let error as Failure { if error.code == "not_found" { return nil }; throw error }
+        defer { close(fd) }
+        let info = try identity(fd); try plainFile(info); try metadataSupported(fd)
+        guard let rootInfo, info.st_dev == rootInfo.st_dev, info.st_uid == geteuid() else { throw Failure("unsupported_file") }
+        let data = try regularBytes(fd)
+        return (data, info)
+    }
+    func matches(_ path: String, hash: String?, inode: UInt64? = nil, mode: UInt16? = nil, group: UInt32? = nil) throws -> Bool {
+        guard let value = try file(path) else { return hash == nil }
+        return hash != nil && digest(value.0) == hash && (inode == nil || UInt64(value.1.st_ino) == inode) && (mode == nil || value.1.st_mode & 0o777 == mode) && (group == nil || value.1.st_gid == group)
+    }
+    func storeMatches(_ path: String, hash: String?, inode: UInt64?, mode: UInt16? = nil, group: UInt32? = nil) throws -> Bool {
+        let fd = openat(store, path, O_RDONLY | O_NONBLOCK | openBoundary)
+        if fd < 0 { if errno == ENOENT { return false }; throw Failure("journal_io") }; defer { close(fd) }
+        let info = try identity(fd); try plainFile(info)
+        return digest(try regularBytes(fd)) == hash && (inode == nil || UInt64(info.st_ino) == inode) && (mode == nil || info.st_mode & 0o777 == mode) && (group == nil || info.st_gid == group)
+    }
+    func validateParents(_ path: String, capture: Bool = false) throws {
+        let parts = path.split(separator: "/").map(String.init)
+        if parts.count < 2 { return }
+        for index in 1..<parts.count {
+            let parent = parts.prefix(index).joined(separator: "/")
+            let fd: Int32
+            do { fd = try beneath(root, parent, O_RDONLY | O_DIRECTORY) }
+            catch let error as Failure {
+                if error.code == "not_found" && capture { return }
+                if error.code == "not_found" { throw Failure("parent_identity_changed") }
+                throw error
+            }
+            defer { close(fd) }
+            let info = try identity(fd)
+            guard let rootInfo, info.st_dev == rootInfo.st_dev,
+                  try pathOf(fd).precomposedStringWithCanonicalMapping == (request.sourcePath + "/" + parent).precomposedStringWithCanonicalMapping else { throw Failure("unsafe_path") }
+            try metadataSupported(fd, replacing: false)
+            let known = journal!.parents.first(where: { $0.path == parent })?.inode
+                ?? journal!.directories.first(where: { $0.path == parent && $0.state == "installed" })?.inode
+            if let known { guard UInt64(info.st_ino) == known else { throw Failure("parent_identity_changed") } }
+            else if capture { journal!.parents.append(ParentIdentity(path: parent, inode: UInt64(info.st_ino))) }
+            else { throw Failure("parent_identity_changed") }
+        }
+    }
+    func preflight(_ changes: [Change]) throws {
+        guard changes.count <= 100 else { throw Failure("change_limit") }
+        var paths = Set<String>(); var total = 0; var parentPaths = Set<String>()
+        for (index, change) in changes.enumerated() {
+            try relativePath(change.path)
+            let key = change.path.precomposedStringWithCanonicalMapping.lowercased()
+            guard paths.insert(key).inserted, ["added", "modified", "deleted"].contains(change.kind), change.mode <= 0o777,
+                  change.beforeBytes >= 0, change.beforeBytes <= maxFile else { throw Failure("invalid_change") }
+            let after = change.afterBase64.flatMap { Data(base64Encoded: $0) }
+            guard (change.kind == "added") == (change.beforeHash == nil), (change.kind == "deleted") == (change.afterHash == nil),
+                  change.beforeHash == nil || hashValid(change.beforeHash!), change.afterHash == nil || hashValid(change.afterHash!),
+                  (change.kind == "deleted" && change.afterBase64 == nil) || (after != nil && digest(after!) == change.afterHash && after!.count <= maxFile && !after!.contains(0) && String(data: after!, encoding: .utf8) != nil) else { throw Failure("invalid_change") }
+            total += change.beforeBytes + (after?.count ?? 0)
+            guard total <= 8 * maxFile else { throw Failure("change_limit") }
+            do {
+                try validateParents(change.path, capture: true)
+                let before = try file(change.path)
+                guard (change.kind == "added" && before == nil) || (before != nil && digest(before!.0) == change.beforeHash && before!.0.count == change.beforeBytes && before!.1.st_mode & 0o777 == change.mode) else { throw Failure("preflight_conflict") }
+                if let before {
+                    guard !before.0.contains(0), String(data: before.0, encoding: .utf8) != nil else { throw Failure("unsupported_file") }
+                    journal!.files[index].originalInode = UInt64(before.1.st_ino)
+                    journal!.files[index].originalGroup = before.1.st_gid
+                    let backup = prefix + "-baseline-\(index)"
+                    try durableObject(store, backup, before.0)
+                    journal!.files[index].baselineBackup = backup
+                }
+            } catch {
+                journal!.files[index].state = "conflict"; journal!.files[index].error = (error as? Failure)?.code ?? "preflight_conflict"
+                throw error
+            }
+            let components = change.path.split(separator: "/")
+            for count in 1..<components.count { parentPaths.insert(components.prefix(count).joined(separator: "/")) }
+            guard parentPaths.count <= 1000, parentPaths.reduce(0, { $0 + $1.utf8.count }) <= 512 * 1024 else { throw Failure("change_limit") }
+        }
+        for path in paths {
+            let parts = path.split(separator: "/")
+            for index in 1..<parts.count { if paths.contains(parts.prefix(index).joined(separator: "/")) { throw Failure("unsafe_path") } }
+        }
+    }
+    func parents(_ path: String) throws {
+        let parts = path.split(separator: "/").map(String.init)
+        if parts.count < 2 { return }
+        for index in 1..<parts.count {
+            let parent = parts.prefix(index).joined(separator: "/")
+            do {
+                let fd = try beneath(root, parent, O_RDONLY | O_DIRECTORY); defer { close(fd) }
+                let known = journal!.parents.first(where: { $0.path == parent })?.inode
+                    ?? journal!.directories.first(where: { $0.path == parent && $0.state == "installed" })?.inode
+                guard UInt64(try identity(fd).st_ino) == known else { throw Failure("parent_identity_changed") }
+                continue
+            }
+            catch let failure as Failure { if failure.code != "not_found" { throw failure } }
+            try rootCurrent()
+            let stage = ".deepfield-apply-" + UUID().uuidString
+            journal!.directories.append(DirectoryState(path: parent, stage: stage)); let row = journal!.directories.count - 1
+            try persist()
+            // The private same-volume stage has no project-controlled parents.
+            // Installing a nested directory still uses kernel rename bounds.
+            try checked(mkdirat(store, stage, 0o755), "directory_io")
+            let fd = try beneath(store, stage, O_RDONLY | O_DIRECTORY)
+            journal!.directories[row].inode = UInt64(try identity(fd).st_ino); try sync(fd); close(fd); try persist()
+            try checked(renameatx_np(store, stage, root, parent, UInt32(RENAME_EXCL) | renameBoundary), "directory_conflict")
+            try sync(root); try sync(store); journal!.directories[row].state = "installed"; try persist()
+        }
+    }
+    func stage(_ index: Int) throws {
+        let change = journal!.files[index].change
+        if change.kind == "deleted" { return }
+        try rootCurrent()
+        let name = ".deepfield-apply-" + UUID().uuidString
+        journal!.files[index].stage = name; try persist()
+        let data = Data(base64Encoded: change.afterBase64!)!
+        try durableObject(store, name, data, mode: mode_t(change.kind == "added" ? 0o644 : change.mode))
+        let fd = try beneath(store, name)
+        if let group = journal!.files[index].originalGroup {
+            try checked(fchown(fd, uid_t.max, group), "unsupported_metadata")
+            // Preserve existing permissions even when the app's umask is
+            // stricter. New files retain normal non-executable umask behavior.
+            try checked(fchmod(fd, mode_t(change.mode)), "unsupported_metadata")
+            try sync(fd, full: true)
+        }
+        let info = try identity(fd)
+        journal!.files[index].candidateInode = UInt64(info.st_ino)
+        journal!.files[index].targetMode = info.st_mode & 0o777
+        close(fd); try persist()
+    }
+    func classifyStatus() -> String {
+        guard let journal else { return "unknown" }
+        if journal.files.contains(where: { $0.state == "unknown" || $0.state == "intent" }) || journal.directories.contains(where: { $0.state == "unknown" || $0.state == "intent" }) { return "unknown" }
+        if journal.files.allSatisfy({ $0.state == "applied" }) { return "applied" }
+        if journal.files.contains(where: { $0.state == "applied" }) || journal.directories.contains(where: { $0.state == "installed" }) { return "partial" }
+        return "conflict"
+    }
+    func commit(_ index: Int) throws {
+        let row = journal!.files[index]; let change = row.change
+        try rootCurrent(); try validateParents(change.path)
+        guard try matches(change.path, hash: change.beforeHash, inode: row.originalInode, mode: change.kind == "added" ? nil : change.mode, group: row.originalGroup) else { throw Failure("preflight_conflict") }
+        if change.kind != "deleted" { guard try storeMatches(row.stage!, hash: change.afterHash, inode: row.candidateInode) else { throw Failure("stage_changed") } }
+        let backup = prefix + "-original-\(index)"
+        journal!.files[index].backup = change.kind == "added" ? nil : backup
+        journal!.files[index].state = "intent"; try persist()
+        try checkpoint("before_commit", index)
+        if change.kind == "added" {
+            try checked(renameatx_np(store, row.stage!, root, change.path, UInt32(RENAME_EXCL) | renameBoundary), "commit_conflict")
+        } else if change.kind == "deleted" {
+            try checked(renameatx_np(root, change.path, store, backup, UInt32(RENAME_EXCL) | renameBoundary), "commit_conflict")
+        } else {
+            try checked(renameatx_np(store, row.stage!, root, change.path, UInt32(RENAME_SWAP) | renameBoundary), "commit_conflict")
+        }
+        try sync(root); try sync(store)
+        try checkpoint("after_commit", index)
+        // Kernel beneath/no-follow resolution is not an atomic CAS of ordinary
+        // parent inodes. A namespace replacement in the final rename window
+        // leaves an unknown outcome; preserve its bytes and never restore into
+        // that changed namespace or declare the operation applied.
+        try rootCurrent(); try validateParents(change.path)
+        // Verify the actual displaced inode, not only the earlier opened file.
+        if change.kind == "deleted" {
+            guard (try? storeMatches(backup, hash: change.beforeHash, inode: row.originalInode, mode: change.mode, group: row.originalGroup)) == true else {
+                // Definite live conflict: exclusive restore cannot clobber a new
+                // user file. Interrupted/unknown paths never reach this branch.
+                try rootCurrent(); try validateParents(change.path)
+                if renameatx_np(store, backup, root, change.path, UInt32(RENAME_EXCL) | renameBoundary) == 0 {
+                    try sync(root); try sync(store); journal!.files[index].state = "conflict"
+                }
+                throw Failure("post_commit_conflict")
+            }
+        } else if change.kind == "modified" {
+            guard (try? storeMatches(row.stage!, hash: change.beforeHash, inode: row.originalInode, mode: change.mode, group: row.originalGroup)) == true else {
+                if try matches(change.path, hash: change.afterHash, inode: row.candidateInode) {
+                    try rootCurrent(); try validateParents(change.path)
+                    try checked(renameatx_np(store, row.stage!, root, change.path, UInt32(RENAME_SWAP) | renameBoundary), "post_commit_conflict")
+                    try sync(root); try sync(store)
+                    if try storeMatches(row.stage!, hash: change.afterHash, inode: row.candidateInode) {
+                        journal!.files[index].state = "conflict"
+                    }
+                }
+                throw Failure("post_commit_conflict")
+            }
+            try checked(renameatx_np(store, row.stage!, store, backup, UInt32(RENAME_EXCL) | renameBoundary), "backup_move_failed")
+            try sync(store)
+        }
+        guard try matches(change.path, hash: change.afterHash, inode: change.kind == "deleted" ? nil : row.candidateInode, mode: row.targetMode, group: row.originalGroup) else { throw Failure("post_commit_conflict") }
+        try rootCurrent(); try validateParents(change.path)
+        journal!.files[index].state = "applied"; try persist()
+    }
+    func inspect() throws {
+        guard journal != nil else { return }
+        for index in journal!.files.indices {
+            let row = journal!.files[index], change = row.change
+            guard row.state == "intent" || row.state == "unknown" else { continue }
+            do {
+                // Hash and candidate inode alone do not identify the approved
+                // destination. Recovery also requires the saved parent chain.
+                try rootCurrent(); try validateParents(change.path)
+                if change.kind == "deleted" {
+                    if try matches(change.path, hash: nil), let backup = row.backup, try storeMatches(backup, hash: change.beforeHash, inode: row.originalInode) { journal!.files[index].state = "applied" }
+                    else if try matches(change.path, hash: change.beforeHash, inode: row.originalInode) { journal!.files[index].state = "unapplied" }
+                    else { journal!.files[index].state = "unknown" }
+                } else if let inode = row.candidateInode, try matches(change.path, hash: change.afterHash, inode: inode, mode: row.targetMode, group: row.originalGroup) {
+                    if change.kind == "added" { journal!.files[index].state = "applied" }
+                    else if let backup = row.backup, (try? storeMatches(backup, hash: change.beforeHash, inode: row.originalInode, mode: change.mode, group: row.originalGroup)) == true { journal!.files[index].state = "applied" }
+                    else if let stage = row.stage, (try? storeMatches(stage, hash: change.beforeHash, inode: row.originalInode, mode: change.mode, group: row.originalGroup)) == true {
+                        journal!.files[index].state = "applied"
+                        journal!.files[index].backup = stage
+                    }
+                    else { journal!.files[index].state = "unknown" }
+                } else if try matches(change.path, hash: change.beforeHash, inode: row.originalInode) { journal!.files[index].state = "unapplied" }
+                else { journal!.files[index].state = "unknown" }
+                try rootCurrent(); try validateParents(change.path)
+            } catch { journal!.files[index].state = "unknown" }
+        }
+        for index in journal!.directories.indices {
+            let row = journal!.directories[index]
+            guard row.state == "intent" || row.state == "unknown" else { continue }
+            do {
+                try rootCurrent(); try validateParents(row.path)
+                let fd = try beneath(root, row.path, O_RDONLY | O_DIRECTORY); defer { close(fd) }
+                journal!.directories[index].state = UInt64(try identity(fd).st_ino) == row.inode ? "installed" : "unknown"
+                try rootCurrent(); try validateParents(row.path)
+            } catch {
+                do {
+                    let fd = try beneath(store, row.stage, O_RDONLY | O_DIRECTORY); defer { close(fd) }
+                    journal!.directories[index].state = UInt64(try identity(fd).st_ino) == row.inode ? "unapplied" : "unknown"
+                } catch { journal!.directories[index].state = "unknown" }
+            }
+        }
+        journal!.status = classifyStatus(); try persist(); try clearActiveIfKnown()
+    }
+    func result() throws {
+        guard let journal else { throw Failure("journal_invalid") }
+        var value: [String: Any] = ["kind":"result", "operationId":journal.operationId, "fingerprint":journal.fingerprint, "revision":journal.revision, "status":journal.status,
+            "files":journal.files.map { row -> [String: Any] in
+                var file: [String: Any] = ["path":row.change.path, "kind":row.change.kind, "state":row.state]
+                if let error = row.error { file["error"] = error }; if let backup = row.backup { file["backup"] = backup }; if let stage = row.stage { file["stage"] = stage }
+                if let backup = row.baselineBackup { file["baselineBackup"] = backup }
+                return file
+            }, "directories":journal.directories.map { ["path":$0.path, "state":$0.state, "stage":$0.stage] }]
+        if let error = journal.error { value["error"] = error }; try emit(value)
+    }
+    func run() throws {
+        if let data = try readObject(journalName) {
+            journal = try JSONDecoder().decode(Journal.self, from: data)
+            guard journal!.fingerprint == request.fingerprint, journal!.operationId == request.operationId,
+                  journal!.sourceDevice == request.sourceDevice, journal!.sourceInode == request.sourceInode else { throw Failure("operation_mismatch") }
+            if ["applied", "conflict", "partial"].contains(journal!.status) { try clearActiveIfKnown(); try result(); return }
+            do { try openRoot(); try inspect() }
+            catch { journal!.status = "unknown"; journal!.error = (error as? Failure)?.code ?? "recovery_unknown"; try? persist() }
+            try result(); return
+        }
+        if request.action == "inspect" { try emit(["kind":"result", "status":"not_found"]); return }
+        try openRoot(); try setActive()
+        let changes = request.changes ?? []
+        journal = Journal(version: 1, operationId: request.operationId, fingerprint: request.fingerprint, revision: request.revision,
+            sourcePath: request.sourcePath, sourceDevice: request.sourceDevice, sourceInode: request.sourceInode, files: changes.map { FileState(change: $0) })
+        try persist()
+        do {
+            try preflight(changes); try persist(); try checkpoint("preflight")
+            for index in changes.indices {
+                do { try parents(changes[index].path); try stage(index); try commit(index) }
+                catch {
+                    let code = (error as? Failure)?.code ?? "apply_io"
+                    if journal!.files[index].state != "conflict" { journal!.files[index].state = journal!.files[index].state == "intent" ? "unknown" : "conflict" }
+                    journal!.files[index].error = code; throw error
+                }
+            }
+            journal!.status = "applied"; try persist(); try clearActiveIfKnown()
+        } catch {
+            journal!.error = (error as? Failure)?.code ?? "apply_io"
+            journal!.status = classifyStatus()
+            do { try persist(); try clearActiveIfKnown() }
+            catch { journal!.status = "unknown"; journal!.error = "journal_io" }
+        }
+        try result()
+    }
+}
+
+do {
+    guard #available(macOS 26.0, *) else { throw Failure("unsupported_platform") }
+    if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--probe" {
+        try probe(CommandLine.arguments[2])
+        print("{\"supported\":true}")
+    } else {
+        let input = try readFrame(STDIN_FILENO, limit: 16 * maxFile)
+        let request = try JSONDecoder().decode(Request.self, from: input)
+        try ApplyOwner(request).run()
+    }
+} catch {
+    let code = (error as? Failure)?.code ?? "apply_failed"
+    print("{\"error\":\"\(code)\"}")
+    exit(1)
+}

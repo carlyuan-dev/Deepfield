@@ -72,10 +72,13 @@ export function createPiChatAgent(
         return timeline;
       }
       const handoff = createExecutionHandoff();
-      const turnToolSessions = toolSessions && turn?.maxSearchCalls !== undefined ? withChildSearchBudget(toolSessions, turn.maxSearchCalls) : toolSessions;
+      const codingToolSessions: PiToolSessionProvider | undefined = toolSessions && actor === "main_agent" && request.context.coding
+        ? { ...toolSessions, createAgentTools: context => toolSessions.createAgentTools({ ...context, ...(context.actor === "main_agent" ? { coding: { chatRequestId: request.requestId, editable: request.context.coding?.editable === true } } : {}) }) }
+        : toolSessions;
+      const turnToolSessions = codingToolSessions && turn?.maxSearchCalls !== undefined ? withChildSearchBudget(codingToolSessions, turn.maxSearchCalls) : codingToolSessions;
       const executor = createPiAgentExecutor(
         { runtime: observedRuntime, getApiKey: (snapshot, providerId) => gateway.getApiKey(snapshot, providerId), createSearchProvider: searchProviderFactory },
-        { ...(turn?.hasPendingMessages ? { hasPendingMessages: turn.hasPendingMessages } : {}), tools: [...(actor === 'child_agent' ? [] : tools), ...(turn?.tools ?? []), ...(actor === 'child_agent' ? [] : capabilityTools?.(request, handoff) ?? [])], handoff, ...(skills === undefined ? {} : { skills }), runtimeContext,
+        { coding: actor === "main_agent" && request.context.coding?.editable === true, ...(turn?.hasPendingMessages ? { hasPendingMessages: turn.hasPendingMessages } : {}), tools: [...(actor === 'child_agent' ? [] : tools), ...(turn?.tools ?? []), ...(actor === 'child_agent' ? [] : capabilityTools?.(request, handoff) ?? [])], handoff, ...(skills === undefined ? {} : { skills }), runtimeContext,
           ...(turnToolSessions === undefined ? {} : { toolSessions: turnToolSessions }), toolActor: actor,
           ...(diagnosticSink === undefined ? {} : { diagnosticSink }) },
       );

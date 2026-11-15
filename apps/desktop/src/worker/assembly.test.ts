@@ -184,6 +184,13 @@ describe("utility worker assembly (focused revision)", () => {
       "read_webpage",
       "check_link_accessibility",
       "web_search",
+      "read",
+      "list_files",
+      "search_files",
+      "edit",
+      "write",
+      "bash",
+      "finish_coding",
     ]);
     loop.dispose();
   });

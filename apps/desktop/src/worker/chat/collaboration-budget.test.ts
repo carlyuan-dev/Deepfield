@@ -65,3 +65,16 @@ it("preserves an admission rejection when the model loop wraps it as a provider 
     await expect(budget.run(async () => { throw new Error("unrelated failure"); })).rejects.toThrow("unrelated failure");
   } finally { budget.close(); }
 });
+
+it('allows the Coding time scope while retaining the final-answer reserve', () => {
+  let now = 0;
+  const budget = createCollaborationBudget({ active: true, maxRequests: 40, maxDurationMs: 1_200_000, now: () => now });
+  try {
+    now = 600_001;
+    expect(budget.shouldFinalize).toBe(false);
+    expect(budget.snapshot().remainingMs).toBe(599_999);
+    now = 1_140_000;
+    expect(budget.shouldFinalize).toBe(true);
+    expect(budget.snapshot().remainingMs).toBe(60_000);
+  } finally { budget.close(); }
+});

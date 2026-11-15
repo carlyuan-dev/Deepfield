@@ -11,6 +11,8 @@ import type {
 import type { JsonObject, ToolExecutionBatchScope, ToolExecutionEvent } from "@deepfield/contracts";
 import type { ModelToolOrigin } from "@deepfield/capability-sdk";
 import { toolResultProjection } from "./tool-source-projection.js";
+import { recordSuccessfulToolOutput } from "../agent/pi-trusted-tool-output.js";
+export { successfulToolOutput } from "../agent/pi-trusted-tool-output.js";
 
 export interface PiToolAdapterContext extends ToolRunContext {
   toolSet: ToolSet;
@@ -25,11 +27,6 @@ export interface PiToolAdapterOptions {
 }
 
 const MAX_DETERMINISTIC_TEXT_BYTES = 8192;
-// Capability validation can inspect the trusted output without putting it in
-// Pi history, renderer events or serialized diagnostics. Entries follow GC.
-const successfulOutputs = new WeakMap<object, unknown>();
-export function successfulToolOutput(result: object): unknown { return successfulOutputs.get(result); }
-
 /** UTF-8-safe truncation that never splits a surrogate pair. */
 function truncateUtf8(text: string, maxBytes: number): string {
   let low = 0;
@@ -166,11 +163,21 @@ function toAgentTool(
             omittedItems: definition.identity.name === "web_search" && Array.isArray((result.output as { results?: unknown })?.results) ? (result.output as { results: unknown[] }).results.length - (projection.resultCount ?? 0) : null,
           },
         };
+        const commandOutput = result.output !== null && typeof result.output === "object" && !Array.isArray(result.output) ? result.output : undefined;
         const agentResult = {
           content: [{ type: "text" as const, text }],
-          details: { executionId, budgetConsumed: result.budgetConsumed, ...(modelOrigin.sources.length ? { modelOrigin } : {}) },
+          details: { executionId, budgetConsumed: result.budgetConsumed, ...(modelOrigin.sources.length ? { modelOrigin } : {}),
+            // Preserve only a content-free execution fact. Runner completion
+            // alone is insufficient for bash: nonzero/timeout receipts are
+            // deliberately returned to the model as normal tool feedback.
+            ...((definition.identity.name === "edit" || definition.identity.name === "write") && definition.effect === "project.write"
+              ? { codingExecutionSucceeded: true }
+              : definition.identity.name === "bash" && definition.effect === "project.execute"
+                ? { codingExecutionSucceeded: commandOutput?.status === "completed" && commandOutput?.exitCode === 0 && commandOutput?.timedOut === false }
+                : {}),
+          },
         };
-        successfulOutputs.set(agentResult, result.output);
+        recordSuccessfulToolOutput(agentResult, result.output);
         return agentResult;
       }
       const failure = result.failure ?? {

@@ -17,7 +17,7 @@ export interface ApplicationRuntimeDeps {
   titleGenerator?: ConversationTitleGenerator;
   capabilityDirectory?: () => import("@deepfield/application").CapabilityDirectoryEntry[];
   capabilityHelp?: () => import("@deepfield/application").CapabilityUserHelp[];
-  helpTools?: (webSearch: boolean) => Array<{ name: string; description: string }>;
+  helpTools?: (webSearch: boolean, conversationId?: string) => Array<{ name: string; description: string }>;
   onRequestStarted?: (requestId: string, conversationId: string, prompt: string, restoredKeys: readonly string[]) => void;
   onRequestFinished?: (requestId: string) => void;
   onAnalysisChanged?: (conversationId: string) => void;

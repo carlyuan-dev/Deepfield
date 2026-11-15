@@ -17,3 +17,5 @@ export * from "./memory.js";
 export * from "./memory-projection.js";
 export * from "./compaction.js";
 export * from "./chat-collaboration.js";
+
+export * from "./coding.js";

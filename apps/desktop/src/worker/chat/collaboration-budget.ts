@@ -4,11 +4,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 export function createCollaborationBudget(options: {
   modelCalls?: number; remainingMs?: number; maxRequests?: number;
-  active?: boolean; now?: () => number;
+  active?: boolean; now?: () => number; maxDurationMs?: number;
 } = {}) {
   const now = options.now ?? Date.now;
   const started = now();
-  const duration = Math.max(0, Math.min(600_000, options.remainingMs ?? 600_000));
+  const maximumDuration = Math.min(1_200_000, Math.max(1, options.maxDurationMs ?? 600_000));
+  const duration = Math.max(0, Math.min(maximumDuration, options.remainingMs ?? maximumDuration));
   const max = options.maxRequests ?? 32;
   let calls = options.modelCalls ?? 0;
   let active = options.active ?? false;

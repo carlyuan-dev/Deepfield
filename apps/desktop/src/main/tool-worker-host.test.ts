@@ -464,3 +464,17 @@ describe("tool worker host lifecycle (focused revision)", () => {
     expect(posted).toHaveLength(1);
   });
 });
+
+describe('Coding native search failures', () => {
+  it.each([['execution_file_not_found', 'file_not_found'], ['execution_invalid_search', 'invalid_input']])('projects %s to the existing safe tool code', async (reason, code) => {
+    const posted: unknown[] = [];
+    const host = createToolWorkerHost({ audit: fakeAudit().audit, secrets: { get: () => undefined }, postMessage: value => posted.push(value),
+      coding: { assertActive: () => {}, call: async () => { throw new Error(reason); } } });
+    try {
+      host.handleRequest({ hostRequestId: 'search-error', kind: 'host.request', method: 'coding.call',
+        payload: { chatRequestId: 'chat', toolCallId: 'search', command: { operation: 'search', path: '.', query: 'needle' } } });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(posted).toMatchObject([{ ok: true, payload: { result: { status: 'error', code } } }]);
+    } finally { host.dispose(); }
+  });
+});

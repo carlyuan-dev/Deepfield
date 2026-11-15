@@ -1,3 +1,4 @@
+import { CodingContextSchema } from "./coding.js";
 import { ChatMemorySnapshotSchema } from "./memory.js";
 import { ChatCollaborationStateSchema, ChatCollaborationEventSchema, type ChatAgentTask } from "./chat-collaboration.js";
 import { ChatCompactionSchema } from "./compaction.js";
@@ -27,6 +28,7 @@ export const AgentContextSnapshotSchema = Type.Object(
     systemPrompt: Type.String(),
     humanPrompt: Type.Optional(Type.String()),
     memory: Type.Optional(ChatMemorySnapshotSchema),
+    coding: Type.Optional(CodingContextSchema),
     compaction: Type.Optional(ChatCompactionSchema),
     collaboration: Type.Optional(ChatCollaborationStateSchema),
     finalizationSystemPrompt: Type.Optional(Type.String()),

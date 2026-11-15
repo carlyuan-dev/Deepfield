@@ -6,6 +6,7 @@ directories:
 files:
   - out/**
   - "!out/capabilities/**"
+  - "!out/execution/**"
   - package.json
 # node_modules (production deps only: @earendil-works/pi-*, typebox) are
 # included automatically by electron-builder from package.json dependencies.
@@ -27,3 +28,7 @@ extraResources:
     to: skills
     filter:
       - "**/*"
+  - from: out
+    to: .
+    filter:
+      - "execution/**/*"

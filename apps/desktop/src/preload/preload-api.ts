@@ -1,3 +1,4 @@
+import { CODING_CHANNELS, CodingEnvironmentSchema, CodingResultSchema, CodingWorkspaceSchema } from "@deepfield/contracts";
 import { MEMORY_CHANNELS } from "@deepfield/contracts";
 import { Type, type TSchema } from "typebox";
 import { Value } from "typebox/value";
@@ -101,6 +102,15 @@ export function createPreloadApi(ipc: IpcBridge): DesktopApi {
     return invokeResult<T>(channel, result, ...args);
   };
   return {
+    coding: {
+      environment: () => invokeResult(CODING_CHANNELS.environment, CodingEnvironmentSchema),
+      repairEnvironment: () => invokeResult(CODING_CHANNELS.repairEnvironment, CodingEnvironmentSchema),
+      prepareApply: (id,taskId,revision) => invokeResult(CODING_CHANNELS.prepareApply,Type.Null(),id,taskId,revision),
+      result: id => invokeResult(CODING_CHANNELS.result, Type.Union([CodingResultSchema, Type.Null()]), id),
+      get: id => invokeResult(CODING_CHANNELS.get, Type.Union([CodingWorkspaceSchema, Type.Null()]), id),
+      choose: id => invokeResult(CODING_CHANNELS.choose, Type.Union([CodingWorkspaceSchema, Type.Null()]), id),
+      clear: id => invokeResult(CODING_CHANNELS.clear, Type.Null(), id),
+    },
     memory: {
       get: query => invokeResult(MEMORY_CHANNELS.get, Type.Unknown(), query ?? ""),
       configure: patch => invokeResult(MEMORY_CHANNELS.configure, Type.Unknown(), patch),

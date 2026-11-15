@@ -1,3 +1,4 @@
+import { CodingCommandSchema } from "./coding.js";
 import { MemoryCommandSchema } from "./memory.js";
 import { ChatCollaborationStateSchema, ChatAgentCancelSchema } from "./chat-collaboration.js";
 import { Type, type Static, type TProperties } from "typebox";
@@ -23,6 +24,15 @@ export type ToolActor = Static<typeof ToolActorSchema>;
 
 /** Stable ToolFailureCode literals mirroring @deepfield/tool-platform codes. */
 export const ToolFailureCodeSchema = Type.Union([
+  Type.Literal("version_conflict"),
+  Type.Literal("execution_unavailable"),
+  Type.Literal("execution_unknown"),
+  Type.Literal("execution_limit"),
+  Type.Literal("edit_not_found"),
+  Type.Literal("edit_ambiguous"),
+  Type.Literal("edit_overlap"),
+
+  Type.Literal("file_not_found"), Type.Literal("file_changed"), Type.Literal("scope_closed"),
   Type.Literal("invalid_input"),
   Type.Literal("tool_not_found"),
   Type.Literal("tool_not_allowed"),
@@ -262,6 +272,13 @@ export const HostConversationSearchPayloadSchema = Type.Object(
 
 /** Narrow host RPC requests: explicit audit, secret and read-only conversation methods. */
 export const HostRequestSchema = Type.Union([
+  Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.request"), method: Type.Union([Type.Literal("coding.prepare"), Type.Literal("coding.apply.prepare")]), payload: Type.Object({
+    chatRequestId: Type.String({ minLength: 1 }), toolCallId: Type.String({ minLength: 1 }),
+  }, { additionalProperties: false }) }, { additionalProperties: false }),
+  Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.request"), method: Type.Literal("coding.call"), payload: Type.Object({
+    chatRequestId: Type.String({ minLength: 1 }), toolCallId: Type.String({ minLength: 1 }), command: CodingCommandSchema,
+    actor: Type.Optional(Type.Union([Type.Literal("main_agent"), Type.Literal("child_agent")])),
+  }, { additionalProperties: false }) }, { additionalProperties: false }),
   Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.request"), method: Type.Literal("chat.collaboration"), payload: Type.Object({
     chatRequestId: Type.String({ minLength: 1 }), state: ChatCollaborationStateSchema,
   }, { additionalProperties: false }) }, { additionalProperties: false }),
@@ -363,6 +380,9 @@ export const HostRequestSchema = Type.Union([
 export type HostRequest = Static<typeof HostRequestSchema>;
 
 export const HostRpcMethodSchema = Type.Union([
+  Type.Literal("coding.call"),
+  Type.Literal("coding.prepare"),
+  Type.Literal("coding.apply.prepare"),
   Type.Literal("chat.collaboration"),
   Type.Literal("memory.call"),
   Type.Literal("chat.interaction"),
@@ -397,7 +417,7 @@ export const HostErrorCodeSchema = Type.Union([
  */
 export const HostReplySchema = Type.Union([
   Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.reply"), method: Type.Literal("chat.collaboration"), ok: Type.Literal(true), payload: Type.Object({ saved: Type.Literal(true) }, { additionalProperties: false }) }, { additionalProperties: false }),
-  Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.reply"), method: Type.Union([Type.Literal("capability.call"), Type.Literal("chat.interaction"), Type.Literal("memory.call")]), ok: Type.Literal(true), payload: Type.Object({ result: Type.Unknown() }, { additionalProperties: false }) }, { additionalProperties: false }),
+  Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.reply"), method: Type.Union([Type.Literal("coding.prepare"), Type.Literal("coding.apply.prepare"), Type.Literal("coding.call"), Type.Literal("capability.call"), Type.Literal("chat.interaction"), Type.Literal("memory.call")]), ok: Type.Literal(true), payload: Type.Object({ result: Type.Unknown() }, { additionalProperties: false }) }, { additionalProperties: false }),
   Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.reply"), method: Type.Literal("usage.record"), ok: Type.Literal(true), payload: Type.Object({ acknowledged: Type.Literal(true) }, { additionalProperties: false }) }, { additionalProperties: false }),
   Type.Object({ hostRequestId: Type.String({ minLength: 1 }), kind: Type.Literal("host.reply"), method: Type.Literal("usage.health"), ok: Type.Literal(true), payload: Type.Object({ acknowledged: Type.Literal(true) }, { additionalProperties: false }) }, { additionalProperties: false }),
   Type.Object(

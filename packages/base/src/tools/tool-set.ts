@@ -33,6 +33,8 @@ const TOOL_EFFECTS = new Set([
   "local.compute",
   "conversation.read",
   "project.read",
+  "project.write",
+  "project.execute",
   "imported_file.read",
   "external.open",
   "document.write",

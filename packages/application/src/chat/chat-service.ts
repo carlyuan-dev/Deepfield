@@ -54,7 +54,7 @@ export interface ChatServiceOptions {
   titleGenerator?: ConversationTitleGenerator;
   capabilityDirectory?: () => readonly CapabilityDirectoryEntry[];
   capabilityHelp?: () => readonly CapabilityUserHelp[];
-  helpTools?: (webSearch: boolean) => readonly ChatHelpTool[];
+  helpTools?: (webSearch: boolean, conversationId?: string) => readonly ChatHelpTool[];
   onRequestStarted?: (requestId: string, conversationId: string, prompt: string, restoredKeys: readonly string[]) => void;
   onRequestFinished?: (requestId: string) => void;
   onAnalysisChanged?: (conversationId: string) => void;
@@ -174,7 +174,7 @@ export class ChatService {
     if (isChatHelpRequest(content)) {
       const conversation = this.repositories.conversations.getById(conversationId as ConversationId);
       if (!conversation) throw new ChatServiceError("conversation not found");
-      const answer = renderChatHelp(this.options.helpTools?.(options.webSearch) ?? [], this.options.capabilityHelp?.() ?? []);
+      const answer = renderChatHelp(this.options.helpTools?.(options.webSearch, conversation.id) ?? [], this.options.capabilityHelp?.() ?? []);
       let updated: Conversation;
       try {
         updated = this.repositories.runInTransaction(() => {

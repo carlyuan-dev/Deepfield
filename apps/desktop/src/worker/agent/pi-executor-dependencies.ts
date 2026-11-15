@@ -24,6 +24,8 @@ export interface PiAgentExecutorDependencies {
 }
 
 export interface PiAgentExecutorOptions {
+  /** Trusted Chat binding; enables Coding work-budget guidance and explicit result submission. */
+  coding?: boolean;
   tools?: AgentTool<any>[];
   skills?: SkillCatalogProvider;
   runtimeContext?: RuntimeSystemContextOptions;

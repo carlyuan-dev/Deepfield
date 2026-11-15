@@ -107,6 +107,35 @@ describe("Base Agent independent execution", () => {
     expect(events.filter(event => event.type === "handed_off" || event.type === "completed")).toEqual([{ requestId: "handoff", type: "handed_off" }]);
   });
 
+  it("accepts a trusted standalone tool completion without requesting another model turn", async () => {
+    const f = fixture([answer("", "submit"), answer("unwanted")]);
+    const run = createPiAgentRun({
+      initialState: { model: f.session.model, tools: [f.tool("submit")] },
+      streamFn: f.session.streamFn,
+      shouldStopAfterTurn: () => true,
+    }, { maxAgentTurns: 4, getAcceptedToolCompletion: () => ({ toolCallId: "submit", text: "Delivered result." }) });
+    expect(await run.run("work", new AbortController().signal)).toEqual({ status: "completed", text: "Delivered result." });
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it.each(["unmatched", "failed", "mixed", "cancelled", "provider_failed"] as const)("rejects %s tool completion", async mode => {
+    const response = answer("", "submit");
+    if (mode === "mixed") response.content.push({ type: "toolCall", id: "other", name: "other", arguments: {} });
+    if (mode === "provider_failed") response.stopReason = "error";
+    const f = fixture([response]);
+    const controller = new AbortController();
+    const tool = f.tool("submit");
+    const run = createPiAgentRun({
+      initialState: { model: f.session.model, tools: [{ ...tool, async execute() {
+        if (mode === "failed") throw new Error("receipt failed");
+        if (mode === "cancelled") controller.abort();
+        return tool.execute();
+      } }, f.tool("other")] },
+      streamFn: f.session.streamFn, shouldStopAfterTurn: () => true,
+    }, { maxAgentTurns: 4, getAcceptedToolCompletion: () => ({ toolCallId: mode === "unmatched" ? "forged" : "submit", text: "forged success" }) });
+    await expect(run.run("work", controller.signal)).rejects.toBeDefined();
+  });
+
   it("bundles the safe contract without Pi or Node", async () => {
     const result = await build({ entryPoints: [new URL("./index.ts", import.meta.url).pathname], bundle: true, platform: "browser", write: false, metafile: true });
     expect(Object.keys(result.metafile!.inputs).every(path => /agent\/(index|errors)\.ts$/.test(path))).toBe(true);

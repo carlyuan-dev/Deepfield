@@ -12,6 +12,7 @@ import type { ConversationRepositories } from "./conversation-reader.js";
 import { createRepositoryConversationReader } from "./conversation-reader.js";
 
 export interface ToolWorkerHostOptions {
+  coding?: { prepareApply?(requestId: string, toolCallId: string): Promise<unknown>; prepare?(requestId: string, toolCallId: string): Promise<unknown>; assertActive(requestId: string): void; call(requestId: string, command: import("@deepfield/contracts").CodingCommand, toolCallId?: string): Promise<unknown> };
   /** The host checks the originating request/root; the Worker cannot choose a foreign trace. */
   traceForMemory?(requestId: string, toolCallId: string, trace: TraceScope | undefined): TraceScope | undefined;
   collaboration?: { save(requestId: string, state: import("@deepfield/contracts").ChatCollaborationState): Promise<void> };
@@ -33,6 +34,8 @@ export interface ToolWorkerHost {
 }
 
 const HOST_RPC_METHODS = new Set<HostRpcMethod>([
+  "coding.call",
+  "coding.prepare",
   "chat.collaboration",
   "memory.call",
   "capability.call",
@@ -106,6 +109,50 @@ export function createToolWorkerHost(options: ToolWorkerHostOptions): ToolWorker
   async function handleValid(request: HostRequest): Promise<void> {
     const { hostRequestId, method } = request;
     try {
+      if (method === "coding.apply.prepare") {
+        if(!options.coding?.prepareApply)throw new Error("coding_unavailable");
+        options.coding.assertActive(request.payload.chatRequestId);
+        const result=await options.coding.prepareApply(request.payload.chatRequestId,request.payload.toolCallId);
+        if(!disposed)reply(options.postMessage,{hostRequestId,kind:"host.reply",method,ok:true,payload:{result}});
+        return;
+      }
+      if (method === "coding.prepare") {
+        if (!options.coding?.prepare) throw new Error("coding_unavailable");
+        options.coding.assertActive(request.payload.chatRequestId);
+        const result = await options.coding.prepare(request.payload.chatRequestId, request.payload.toolCallId);
+        options.coding.assertActive(request.payload.chatRequestId);
+        if (!disposed) reply(options.postMessage, { hostRequestId, kind: "host.reply", method, ok: true, payload: { result } });
+        return;
+      }
+      if (method === "coding.call") {
+        if (!options.coding) throw new Error("coding_unavailable");
+        let result: unknown;
+        try {
+          if (request.payload.actor === "child_agent" && (request.payload.command.operation === "write" || request.payload.command.operation === "exec")) throw new Error("coding_permission_denied");
+          result = await options.coding.call(request.payload.chatRequestId, request.payload.command, request.payload.toolCallId);
+          options.coding.assertActive(request.payload.chatRequestId);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : "";
+          const code = reason === "coding_permission_denied" ? "permission_denied"
+            : reason === "execution_version_conflict" || reason === "execution_read_required" ? "version_conflict"
+            : reason === "execution_not_authorized" ? "execution_unavailable"
+            : reason === "execution_outcome_unconfirmed" || reason === "execution_reconcile_required" || reason === "execution_receipt_failed" ? "execution_unknown"
+            : reason === "execution_command_budget_exhausted" || reason === "execution_operation_budget_exhausted" ? "budget_exceeded"
+            : /^execution_(?:operation_limit|command_limit|file_limit|import_limit|workspace_limit|deadline)$/.test(reason) ? "execution_limit"
+            : reason === "execution_binary_file" ? "unsupported_content_type"
+            : reason === "execution_invalid_path" || reason === "execution_invalid_search" || reason === "execution_unsafe_workspace_entry" ? "invalid_input"
+            : reason === "execution_session_closed" || reason === "execution_scope_closed" || reason === "workspace_scope_revoked" ? "scope_closed"
+            : reason === "workspace_snapshot_changed" || reason === "workspace_source_changed" ? "file_changed"
+            : reason === "execution_file_not_found" || reason === "workspace_file_not_found" || reason === "workspace_directory_not_found" ? "file_not_found"
+            : reason === "workspace_read_limit" ? "response_too_large"
+            : reason === "workspace_binary_file" ? "unsupported_content_type"
+            : reason.startsWith("workspace_invalid_") ? "invalid_input" : "executor_failed";
+          result = { status: "error", code };
+          console.warn("[coding] file_operation_failed", { requestId: request.payload.chatRequestId, operation: request.payload.command.operation, code });
+        }
+        if (!disposed) reply(options.postMessage, { hostRequestId, kind: "host.reply", method, ok: true, payload: { result } });
+        return;
+      }
       if (method === "chat.collaboration") {
         if (!options.collaboration) throw new Error("collaboration_unavailable");
         await options.collaboration.save(request.payload.chatRequestId, request.payload.state);

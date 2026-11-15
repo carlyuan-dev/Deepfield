@@ -1,3 +1,4 @@
+import { CodingWorkspace } from "./CodingWorkspace.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   ChatRequestOptions,
@@ -53,6 +54,7 @@ export function ChatView({
   const memory = useMemoryState(api.memory);
   const { state, submit, reload } = useChat(api, conversation.id, eventHub, requestIdFactory, onRequestStart);
   const [draft, setDraft] = useState("");
+  const [preparingWorkspace, setPreparingWorkspace] = useState(false);
   const [cancelError, setCancelError] = useState<string>();
   const [taskCards, setTaskCards] = useState<ChatCapabilityTaskCard[]>([]);
   const [confirmations, setConfirmations] = useState<ChatCapabilityConfirmation[]>([]);
@@ -261,6 +263,8 @@ export function ChatView({
             }} />
           {showLatest && <button className="chat-latest" onClick={scrollToLatest}>回到最新</button>}
           {memory.state?.available && !memory.state.settings.noticeSeen && <MemoryNotice acknowledge={memory.acknowledge} open={openMemorySettings} />}
+          {api.coding && <CodingWorkspace key={conversation.id} api={api.coding} conversationId={conversation.id}
+            disabled={state.sending} onBusy={setPreparingWorkspace} />}
           <Composer
             {...(state.sending && api.chat.cancel ? { onStop: () => {
               const requestId = messages.findLast(message => message.status === "streaming")?.requestId;
@@ -269,7 +273,7 @@ export function ChatView({
             } } : {})}
             value={draft}
             onChange={setDraft}
-            disabled={savingWebSearch || state.sending || state.loadState !== "ready"}
+            disabled={preparingWorkspace || savingWebSearch || state.sending || state.loadState !== "ready"}
             actions={
               <>
                 <WebSearchToggle
@@ -289,7 +293,7 @@ export function ChatView({
               </>
             }
             onSubmit={(content) => {
-              if (savingWebSearch) return;
+              if (savingWebSearch || preparingWorkspace) return;
               lastSubmitted.current = content;
               scrollToLatest();
               setDraft("");

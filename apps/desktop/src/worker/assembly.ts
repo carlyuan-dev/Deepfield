@@ -1,3 +1,4 @@
+import { createPiCodingScopeTools } from "./tools/pi-coding-scope-tool.js";
 import { collaborationFeatureDirectory } from './chat/collaboration-tools.js';
 import { createPiMemoryTools } from "./tools/pi-memory-tools.js";
 import { createMemoryContextTransform } from "./chat/memory-context.js";
@@ -25,6 +26,8 @@ import { createPiCapabilityTools } from "./tools/pi-capability-tools.js";
 import { createPiFeatureCatalogTool } from "./tools/pi-feature-catalog-tool.js";
 
 export interface UtilityAssemblyDeps {
+  /** Trusted host configuration; keeps shared budgets active when delegation is disabled. */
+  allowDelegation?: boolean;
   capabilityLoader?: CapabilityWorkerLoader;
   capabilitySnapshot?: readonly TrustedCapabilityEntry[];
   flushUsage?: () => Promise<void>;
@@ -64,6 +67,7 @@ function cachedSkillCatalogProvider(skillsDir: string): SkillCatalogProvider {
 export function createUtilityAssembly(deps: UtilityAssemblyDeps): UtilityAssembly {
   const toolRuntime = createToolRuntime({
     audit: new RemoteToolAuditSink(deps.hostClient),
+    codingHost: deps.hostClient,
     conversationReader: createHostConversationReader(deps.hostClient),
     registerProbe: deps.registerProbe === true,
   });
@@ -73,8 +77,10 @@ export function createUtilityAssembly(deps: UtilityAssemblyDeps): UtilityAssembl
     fake: () => createFakeChatAgent(),
     pi: () =>
       createPiChatAgent(deps.piRuntime, [], skills, {}, toolRuntime, undefined, undefined, "main_agent", undefined,
-        (request, handoff) => [createPiFeatureCatalogTool(request, toolRuntime, collaborationFeatureDirectory), ...createPiChatInteractionTools(request, deps.hostClient, handoff), ...createPiCapabilityTools(request, deps.hostClient, handoff), ...createPiMemoryTools(request, deps.hostClient)],
-        (request, actor) => createMemoryContextTransform(request, deps.hostClient, actor), { host: deps.hostClient, tools: toolRuntime }),
+        (request, handoff) => request.context.coding?.editable === true
+          ? createPiChatInteractionTools(request, deps.hostClient, handoff).filter(tool => tool.name === "request_user_input")
+          : [createPiFeatureCatalogTool(request, toolRuntime, deps.allowDelegation === false ? [] : collaborationFeatureDirectory), ...createPiChatInteractionTools(request, deps.hostClient, handoff), ...createPiCapabilityTools(request, deps.hostClient, handoff), ...createPiMemoryTools(request, deps.hostClient), ...createPiCodingScopeTools(request, deps.hostClient, handoff)],
+        (request, actor) => createMemoryContextTransform(request, deps.hostClient, actor), { host: deps.hostClient, tools: toolRuntime, ...(deps.allowDelegation !== undefined ? { allowDelegation: deps.allowDelegation } : {}) }),
   });
   const services = createCapabilityHostServices({
     "agent.collaboration.v1": { version: 1 }, // The trusted loader supplies an owner-bound port for each package.

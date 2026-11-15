@@ -2300,3 +2300,72 @@ it.skipIf(!hasSmokeKey)(
   },
   60000,
 );
+
+
+it("keeps Coding budget reminders at the request tail without changing the cached prefix or accumulating reminders", async () => {
+  const messageText = (message: { content: unknown }) => typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+  const recording = makeRecordingInstalledPiRuntime([
+    ...Array.from({ length: 23 }, (_, i) => assistant("", { content: [{ type: "toolCall", id: `probe-${i}`, name: "lookup", arguments: { index: i } }], stopReason: "toolUse" })),
+    assistant("done"),
+    assistant("Checked: done"),
+  ]);
+  const input = request();
+  input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
+  input.toolAccess.maxAgentTurns = 32;
+  const result = await capture(createPiChatAgent(recording.runtime, [{ name: "lookup", label: "lookup", description: "lookup", parameters: Type.Object({ index: Type.Number() }), execute: async () => ({ content: [{ type: "text" as const, text: "checked" }], details: {} }) }]), undefined, input);
+  expect(result.error).toBeUndefined();
+  expect(recording.requests).toHaveLength(25);
+  expect(messageText(recording.requests[0]!.messages.at(-1)!)).toContain("剩余 31 个决策轮，可用于执行工具或完成提交");
+  expect(messageText(recording.requests[23]!.messages.at(-1)!)).toContain("剩余 8 个决策轮");
+  expect(messageText(recording.requests[23]!.messages.at(-1)!)).toContain("有验证缺口时优先处理影响目标的检查与失败");
+  expect(messageText(recording.requests[23]!.messages.at(-1)!)).toContain("随后保留的一轮仅说明预算耗尽，不交付修改候选");
+  for (const sent of recording.requests) {
+    expect(sent.systemPrompt).toBe(recording.requests[0]!.systemPrompt);
+    expect(sent.systemPrompt).not.toContain("代码任务预算");
+    expect(sent.messages.filter(m => messageText(m).includes("代码任务预算"))).toHaveLength(1);
+  }
+});
+
+it("keeps Coding budget guidance out of ordinary Chat", async () => {
+  const fake = new FakePiAgent({ events: [{ type: "agent_start" }, agentEnd([assistant("hello")])] });
+  await capture(createPiChatAgent(makeRuntime(fake, stubModel)));
+  expect(fake.receivedOptions?.initialState?.systemPrompt).not.toContain("代码任务预算");
+});
+
+
+it("gives an early Coding stop one bounded self-check and continues the same tool loop", async () => {
+  const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "changed and verified" }], details: {} }));
+  const recording = makeRecordingInstalledPiRuntime([
+    assistant("继续实施修复。"),
+    assistant("", { content: [{ type: "toolCall", id: "fix", name: "fix", arguments: {} }], stopReason: "toolUse" }),
+    assistant("修复完成，验证通过。"),
+  ]);
+  const input = request();
+  input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
+  input.toolAccess.maxAgentTurns = 6;
+  const result = await capture(createPiChatAgent(recording.runtime, [{ name: "fix", label: "fix", description: "fix", parameters: Type.Object({}), execute }]), undefined, input);
+  expect(result.error).toBeUndefined();
+  expect(execute).toHaveBeenCalledTimes(1);
+  expect(recording.requests).toHaveLength(3);
+  expect(recording.requests[1]!.messages.some(m => JSON.stringify(m.content).includes("宿主完成性自检"))).toBe(true);
+  expect(result.events.at(-1)).toMatchObject({ type: "completed", text: "修复完成，验证通过。" });
+});
+
+it("accepts a checked no-change result without repeatedly extending Coding or inventing writes", async () => {
+  const recording = makeRecordingInstalledPiRuntime([assistant("无需修改。"), assistant("检查完毕，现有实现满足要求，无需修改。")]);
+  const input = request();
+  input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
+  const result = await capture(createPiChatAgent(recording.runtime), undefined, input);
+  expect(result.error).toBeUndefined();
+  expect(recording.requests).toHaveLength(2);
+});
+
+it("does not add a Coding self-check after the reserved budget boundary", async () => {
+  const recording = makeRecordingInstalledPiRuntime([assistant("预算已结束，未完成。")]);
+  const input = request();
+  input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
+  input.toolAccess.maxAgentTurns = 1;
+  await capture(createPiChatAgent(recording.runtime), undefined, input);
+  expect(recording.requests).toHaveLength(1);
+  expect(JSON.stringify(recording.requests[0]!.messages)).not.toContain("宿主完成性自检");
+});

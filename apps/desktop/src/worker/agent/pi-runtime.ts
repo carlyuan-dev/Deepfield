@@ -19,6 +19,7 @@ export interface PiToolSessionProvider {
     traceId: string;
     actor: "main_agent" | "capability" | "child_agent";
     networkEnabled?: boolean;
+    coding?: { chatRequestId: string; editable?: boolean };
     batchScopeFor?: (toolCallId: string) => ToolExecutionBatchScope | undefined;
   }): AgentTool<any>[];
   bindSearchProvider(traceId: string, provider: SearchProvider, limits?: { maxCalls?: number; categoryCalls?: { search?: number; fetch?: number } }): void;
@@ -40,6 +41,7 @@ export interface PiRunDiagnostic {
   outputChars: number;
   stopReason: "stop" | "length" | "tool_use" | "error" | "aborted" | "unknown";
   errorCategory?: PiAgentError["code"];
+  codingCompletionCheck?: { reason: "no_successful_execution"; turn: number; remainingToolDecisionTurns: number };
   startedAt: string;
   finishedAt: string;
   durationMs: number;

@@ -1,8 +1,10 @@
 # Base.Agent 设计文档
 
-版本：0.1 · 更新日期：2026-10-20
+版本：0.2 · 更新日期：2026-11-16
 
 状态：通用 Pi 执行核已实现，Chat 与 Capability 的实际执行路径已接入；0.1.2 本批用户体验验收已收口，证据范围与最终检查状态见 [发布记录](../releases/2026-10-21-v0.1.2.md)。
+
+0.1.5 增加可信场景接受工具终态的可选端口，已用于 Coding 正常完成交付；原有普通 Chat 与 Capability 结束规则保持独立。
 
 可选的多任务执行机制见 [Base.Agent 协作扩展设计](base.agent.collaboration.设计文档.md)；下文描述单 Agent 执行契约。
 
@@ -33,7 +35,9 @@ maxAgentTurns 必须为正安全整数，表示本次运行最多模型轮数。
 
 普通执行器发送 started、text_delta、text_reset、tool_activity、completed 或 handed_off。工具轮前言在出现 tool call 后通过 text_reset 撤回；工具活动只包含工具名、调用标识和状态，不包含原始参数或工具返回。成功终态最多一次。执行失败拒绝 Promise，由调用者映射应用错误事件。
 
-调用前已取消时不启动 prompt；运行中 AbortSignal 触发 Pi abort，结束后清理订阅与取消监听。失败保持 provider_failed、stream_failed 或 incomplete_lifecycle 等中立分类，不回显原始 Provider 错误。最终文本为空、包含工具协议或最终消息仍包含工具调用时不能成功。语言指令由上层提供，Agent 不用字符检测删除合法代码或英文输出。
+调用前已取消时不启动 prompt；运行中 AbortSignal 触发 Pi abort，结束后清理订阅与取消监听。失败保持 provider_failed、stream_failed 或 incomplete_lifecycle 等中立分类，不回显原始 Provider 错误。普通结束要求最终消息无工具调用，且最终文本非空、不包含工具协议。语言指令由上层提供，Agent 不用字符检测删除合法代码或英文输出。
+
+场景可通过可选 `getAcceptedToolCompletion` 回调提供宿主接受的终态调用 ID 与最终文本。Base 核验末条 assistant 只有这一项工具调用，并且实际执行成功事件、配对的成功工具结果均匹配，才接受工具终态；取消、Provider 失败、生命周期与交接校验优先执行。最终文本仍接受同一内容校验。回调和停止条件由可信场景装配，普通工具返回的完成声明不具有终止权限；Base 不识别业务工具名，也不伪造模型消息。
 
 handoff.isRequested 是本次运行的中立交接信号。当前工具批次仍完成调用/结果配对，随后工具被阻止执行，批次后不再请求模型，返回 handed_off。真实人工确认、持久化与恢复授权由 Chat 管理；恢复通过新的执行请求进入。
 
@@ -56,4 +60,4 @@ SDK 的 execution 子入口单向转出中立上下文/来源/事件，并将旧
 
 独立 Base 执行覆盖普通无研究调用、max=1/2、历史不计轮、工具撤销后其他工具继续且不能恢复、预取消与非法最终协议、安全入口浏览器构建。实际消费者沿用 Chat generic-loop、HITL、会话 checkpoint/continuity、Capability 无历史、模型观察/证据裁剪与失败回执保护。Pi 与 Base 依赖边界检查约束精确入口及传递依赖。
 
-本模块自动验证不证明真实 Provider 自然语言遵从、报告质量或桌面交互体验；真实调用与最终用户体验按项目既有验收流程执行。
+工具终态回归核对唯一末尾调用、成功事件与配对结果，以及取消、失败、伪造或多工具批次拒绝。Coding 真实模型与产品链路的验收范围见 [Coding 设计](../chat/chat.coding.设计文档.md)。
