@@ -13,7 +13,7 @@ Deepfield 是面向财经记者的 Apple Silicon macOS 桌面研究工具。本�
 
 `staging` 已退役，开发构建与验收都在 `develop` 完成。默认不强推、不覆盖已有提交。仓库默认分支为 `main`，本地日常工作分支为 `develop`；临时 worktree 按任务建立与整理。历史发布记录中的三分支流程仅描述当时事实。
 
-版本事实见 [0.1.4 发布记录](releases/2026-11-06-v0.1.4.md)。日常测试打包不要求每次提升正式版本号；正式发布按下述版本标签规则执行。
+版本事实见 [0.1.5 发布记录](releases/2026-11-16-v0.1.5.md)。日常测试打包不要求每次提升正式版本号；正式发布按下述版本标签规则执行。
 
 ### 验收批次与提交
 
@@ -145,3 +145,16 @@ file release/mac-arm64/Deepfield.app/Contents/MacOS/Deepfield
 ## 签名与更新
 
 当前产物为未正式签名的本地构建（`identity: null`，仅 adhoc/linker 签名）。公开分发需完成 Developer ID Application 签名与公证。自动更新尚未实现；手动更新安装保留 userData。
+
+## Coding 执行组件构建
+
+原生执行器统一从以下入口构建，默认输出 `out/execution/DeepfieldExecutionProbe`。脚本固定使用 Release，核对 arm64 并执行开发签名；第二个位置参数指定 Swift scratch 目录以复用依赖构建；模块缓存可通过 `CLANG_MODULE_CACHE_PATH` 指定。
+
+```sh
+node scripts/execution/build-runtime-helper.ts out/execution/DeepfieldExecutionProbe /tmp/deepfield-execution-native-build
+node scripts/execution/stage-bundle.ts out/execution/DeepfieldExecutionProbe <固定组件目录> <固定内核文件>
+```
+
+`stage-bundle.ts` 核验执行 helper 签名、内核与 OCI 版本，并构建用于确认写回的 Apply helper；打包器将 `out/execution` 作为应用资源携带。已安装本地 Electron 时可用 `--config.electronDist=node_modules/electron/dist` 复用它完成离线打包。正式发布签名、公证遵循发布流程。
+
+运行镜像通过 `scripts/execution/assemble-runtime.py <Python OCI> <Node OCI> <输出 OCI> --typescript <typescript-5.9.3.tgz>` 离线组装。TypeScript 官方 npm 归档的 SHA-512 在脚本中固定；组装只读归档内容、不执行安装脚本，保留许可证与声明文件。编译器位于 guest 系统目录，通过 `tsc` 使用。生成的运行镜像摘要须同步更新原生准备/启动检查与打包检查；镜像版本更新后使用新的环境存储目录。
