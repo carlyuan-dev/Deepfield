@@ -1,4 +1,15 @@
 export type ToolFailureCode =
+  | "version_conflict"
+  | "execution_unavailable"
+  | "execution_unknown"
+  | "execution_limit"
+  | "edit_not_found"
+  | "edit_ambiguous"
+  | "edit_overlap"
+
+  | "file_not_found"
+  | "file_changed"
+  | "scope_closed"
   | "invalid_input"
   | "tool_not_found"
   | "tool_not_allowed"
@@ -23,6 +34,17 @@ export type ToolFailureCode =
 
 /** Fixed safe messages: raw exception/provider text never crosses this boundary. */
 export const TOOL_FAILURE_MESSAGES: Record<ToolFailureCode, string> = {
+  version_conflict: "文件在读取后发生变化或尚未读取，请重新读取后修改。",
+  execution_unavailable: "代码执行环境或本次任务授权尚未就绪，请先准备代码任务。",
+  execution_unknown: "操作结果尚未确认，已停止继续修改；请检查本次任务记录，勿重复执行。",
+  execution_limit: "本次代码任务已达到文件、操作或时间限制，请缩小任务后再试。",
+  edit_not_found: "未找到需要替换的原文，文件未修改；请重新读取后提供准确原文。",
+  edit_ambiguous: "需要替换的原文出现多次，文件未修改；请提供更完整的上下文。",
+  edit_overlap: "替换范围相互重叠，文件未修改；请分开修改。",
+
+  file_not_found: "项目中未找到该文件或目录，请先浏览目录确认相对路径。",
+  file_changed: "文件或目录身份已变化，请重新选择工作目录后再试。",
+  scope_closed: "本次文件访问权限已结束，请在新的请求中重新确认工作目录。",
   invalid_input: "invalid tool input",
   tool_not_found: "tool not found",
   tool_not_allowed: "tool not allowed",

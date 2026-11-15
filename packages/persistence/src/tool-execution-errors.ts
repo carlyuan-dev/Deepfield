@@ -9,11 +9,21 @@ export class ToolExecutionError extends Error {
 }
 
 /**
- * Local stable failure-code allowlist mirroring @deepfield/tool-platform's
- * public codes (alignment is asserted by tool-failure-codes.test.ts). A Set is
+ * Local stable failure-code allowlist mirroring the public Base.Tools codes
+ * (alignment is asserted by tool-failure-codes.test.ts). A Set is
  * used so prototype keys like __proto__/constructor are never treated as codes.
  */
 export const TOOL_FAILURE_CODES: ReadonlySet<string> = new Set([
+  "version_conflict",
+  "execution_unavailable",
+  "execution_unknown",
+  "execution_limit",
+  "edit_not_found",
+  "edit_ambiguous",
+  "edit_overlap",
+  "file_not_found",
+  "file_changed",
+  "scope_closed",
   "invalid_input",
   "tool_not_found",
   "tool_not_allowed",
