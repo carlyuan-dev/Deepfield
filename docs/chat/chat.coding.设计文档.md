@@ -1,8 +1,8 @@
 # Chat Coding 首版设计文档
 
-版本：0.8 · 日期：2026-11-16 · 状态：**首版已验收：本机沙箱、确认写回、重启成果恢复、Python／JS／TS 产品任务与子 Agent 只读接入已验证；固定 12 题同模型评测达到预设门槛。可写子 Agent 扩展已完成自验，待本批验收。执行环境支持 Apple Silicon + macOS 26**。
+更新：2026-11-27 · 状态：**Coding 首版及可写子 Agent、源码工作区升级已验收。支持受控副本修改、验证、协作集成、确认写回与重启恢复；执行环境为 Apple Silicon + macOS 26。量化测量按独立评测方案推进。**
 
-本文定义主 Chat 的文件与代码任务闭环。受控执行与运行组件的单一契约入口为 [Base.Execution](../base/base.execution.设计文档.md)；量化验证另见 [Coding 评测方案](chat.coding.评测方案.md)。本批范围与版本事实见 [0.1.5 发布记录](../releases/2026-11-16-v0.1.5.md)。
+本文定义主 Chat 的文件与代码任务闭环。受控执行与运行组件的单一契约入口为 [Base.Execution](../base/base.execution.设计文档.md)；量化验证另见 [Coding 评测方案](chat.coding.评测方案.md)。本批范围与版本事实见 [0.2.0 发布记录](../releases/2026-11-27-v0.2.0.md)。
 
 固定输入和基线执行契约见 [Coding 输入精简与基线验证设计](chat.coding.execution-efficiency.设计文档.md)。
 

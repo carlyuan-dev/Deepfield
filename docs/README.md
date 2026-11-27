@@ -35,7 +35,7 @@
 | [Capability 开发指南](capabilities/capability.开发指南.md) | 当前 SDK、构建安装与独立示例包 |
 | [公司调研设计](capabilities/company-research.设计文档.md) | 公司资料、统一队列、两轮报告、证据与导出规则 |
 
-最新版本事实见 [0.1.5 发布记录](releases/2026-11-16-v0.1.5.md)，历史版本见 [0.1.4](releases/2026-11-06-v0.1.4.md)、[0.1.2](releases/2026-10-21-v0.1.2.md) 与 [0.1.1](releases/2026-10-12-v0.1.1.md)；发布记录描述对应版本的验证与限制，不取代当前设计。Capability 包内 `docs/actions/` 与 `docs/help.md` 是运行时使用说明，属于产品契约，必须随包维护和提交。
+最新版本事实见 [0.2.0 发布记录](releases/2026-11-27-v0.2.0.md)，历史版本见 [0.1.5](releases/2026-11-16-v0.1.5.md)、 [0.1.4](releases/2026-11-06-v0.1.4.md)、[0.1.2](releases/2026-10-21-v0.1.2.md) 与 [0.1.1](releases/2026-10-12-v0.1.1.md)；发布记录描述对应版本的验证与限制，不取代当前设计。Capability 包内 `docs/actions/` 与 `docs/help.md` 是运行时使用说明，属于产品契约，必须随包维护和提交。
 
 ## 源码导航
 
