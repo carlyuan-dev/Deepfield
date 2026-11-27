@@ -28,13 +28,14 @@
 | [Chat Compact](chat/chat.compact.设计文档.md) | 会话摘要、输入预算、安全切分与恢复 |
 | [Chat 多 Agent 接入](chat/chat.collaboration.设计文档.md) | 主 Chat 协调、组合派工、上下文隔离与任务展示 |
 | [Chat Coding 首版设计](chat/chat.coding.设计文档.md) | 首版已验收：工作副本、文件与命令工具、确认写回及恢复 |
+| [Coding 执行效率设计](chat/chat.coding.execution-efficiency.设计文档.md) | 固定输入、按需工具、命令输出回读、基线验证和仓库验证入口 |
 | [Chat Coding 评测方案](chat/chat.coding.评测方案.md) | 产品任务、开发集校准与首轮固定 12 题同模型对照已完成 |
 | [Capability 总览](capabilities/capability.overview.设计文档.md) | 可选包、启停、加载隔离与宿主边界 |
 | [Capability 交互协议](capabilities/capability.protocol.设计文档.md) | 动作、页面、任务、产物及 Chat 双入口契约 |
 | [Capability 开发指南](capabilities/capability.开发指南.md) | 当前 SDK、构建安装与独立示例包 |
 | [公司调研设计](capabilities/company-research.设计文档.md) | 公司资料、统一队列、两轮报告、证据与导出规则 |
 
-最新版本事实见 [0.1.4 发布记录](releases/2026-11-06-v0.1.4.md)，历史版本见 [0.1.2](releases/2026-10-21-v0.1.2.md) 与 [0.1.1](releases/2026-10-12-v0.1.1.md)；发布记录描述对应版本的验证与限制，不取代当前设计。Capability 包内 `docs/actions/` 与 `docs/help.md` 是运行时使用说明，属于产品契约，必须随包维护和提交。
+最新版本事实见 [0.1.5 发布记录](releases/2026-11-16-v0.1.5.md)，历史版本见 [0.1.4](releases/2026-11-06-v0.1.4.md)、[0.1.2](releases/2026-10-21-v0.1.2.md) 与 [0.1.1](releases/2026-10-12-v0.1.1.md)；发布记录描述对应版本的验证与限制，不取代当前设计。Capability 包内 `docs/actions/` 与 `docs/help.md` 是运行时使用说明，属于产品契约，必须随包维护和提交。
 
 ## 源码导航
 

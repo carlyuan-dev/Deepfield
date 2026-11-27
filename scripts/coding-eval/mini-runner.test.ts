@@ -59,7 +59,7 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('fixed upstream m
     async function writable(path: string) { await chmod(path, 0o700); for (const item of await readdir(path, { withFileTypes: true })) if (item.isDirectory()) await writable(join(path, item.name)); }
     if (root) { await writable(root); await rm(root, { recursive: true, force: true }); }
   });
-  const run = (modelFetch: typeof fetch, signal?: AbortSignal, outputRoot = root) => runMiniEvaluation({ miniRoot, python, profile, problem: 'Repair answer() so it returns 42; verify the fix.', prepared, dockerHost: host, outputRoot, modelFetch, ...(signal ? { signal } : {}) });
+  const run = (modelFetch: typeof fetch, signal?: AbortSignal, outputRoot = root) => runMiniEvaluation({ miniRoot, python, profile, problem: 'Repair answer() so it returns 42; verify the fix.', prepared, dockerHost: host, outputRoot, modelFetch, sharedResources:process.env.CODING_CGROUP_INTEGRATION === '1', ...(signal ? { signal } : {}) });
   async function noCandidate(result: MiniEvaluationResult) {
     expect(result.candidate).toBeUndefined(); expect(result.fullSnapshot).toBeUndefined();
     expect(result.terminal).toMatchObject({ status: 'cancelled', stop: 'stopped' }); expect(result.terminal!.artifact).toBeUndefined();
@@ -69,15 +69,19 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('fixed upstream m
     const bodies: any[] = [];
     const result = await run(async (_url, init) => { bodies.push(JSON.parse(init!.body as string)); return response([repair[bodies.length - 1]!], `THOUGHT: ${profile.apiKey}`); });
     expect(result.status).toBe('completed'); expect(result.exitReason).toBe('Submitted');
+    if (process.env.CODING_CGROUP_INTEGRATION === '1') expect(result.resources).toMatchObject({version:1,final:{cleaned:true,children:[]},limits:{memoryBytes:3.5*1024**3,cpuQuotaMicros:400000,pids:256}});
     expect(result.provenance).toMatchObject({ commit: MINI_COMMIT, miniVersion: '2.4.6' });
     expect(result.provenance.templateHash).toHaveLength(64); expect(result.provenance.renderedPromptHash).toHaveLength(64);
-    expect(bodies[0]).toMatchObject({ max_tokens: 8192, enable_thinking: false, parallel_tool_calls: true, stream: false });
+    expect(bodies[0]).toMatchObject({ max_tokens: 8192, enable_thinking: true, reasoning_effort: 'low', parallel_tool_calls: true, stream: false });
     expect(bodies[0]).not.toHaveProperty('temperature');
     expect(bodies[0].tools[0].function.parameters.properties).toEqual({ command: { type: 'string', description: 'The bash command to execute' } });
     expect(bodies[0].messages[1].content).toContain('Repair answer() so it returns 42; verify the fix.');
     expect(bodies[0].messages[1].content).toContain('echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt');
     expect(result.requests).toBe(4); expect(result.decisions).toBe(4); expect(result.commands).toBe(4);
     expect(result.usageComplete).toBe(true); expect(result.usage).toHaveLength(4);
+    expect(result.measurement).toMatchObject({ sentRequests: 4, uniqueUsageAttempts: 4, requestsReconciled: true });
+    expect(result.measurement!.preparationMs).toBeGreaterThan(0);
+    expect(result.measurement!.taskWallMs).toBeGreaterThan(0);
     expect(result.fullSnapshot!.changeSet.changes.map(item => item.path)).toEqual(['calc.py', 'debug_repro.py', 'patch.txt']);
     const patch = await readFile(result.candidate!.path, 'utf8');
     expect(await readFile(join(result.userData, 'submitted.patch'), 'utf8')).toBe(patch);
@@ -104,6 +108,7 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('fixed upstream m
     expect(result.status).toBe('completed'); expect(calls).toBe(5); expect(result.decisions).toBe(4); expect(result.requests).toBe(5);
     expect(result.usage.filter(row => row.outcome === 'failed')).toHaveLength(1);
     expect(result.usage.filter(row => row.outcome === 'succeeded')).toHaveLength(4);
+    expect(result.measurement).toMatchObject({ sentRequests: 5, uniqueUsageAttempts: 5, requestsReconciled: true });
   }, 120000);
   it('rejects a 32nd-decision submission before executing its command', async () => {
     let calls = 0;
@@ -122,6 +127,7 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('fixed upstream m
       return new Promise<Response>((_resolve, reject) => { init!.signal!.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true }); controller.abort(); });
     }, controller.signal);
     expect(result.status).toBe('cancelled'); expect(result.requests).toBe(2); expect(result.usage.map(row => row.outcome).sort()).toEqual(['cancelled', 'succeeded']); await noCandidate(result);
+    expect(result.measurement).toMatchObject({ sentRequests: 2, uniqueUsageAttempts: 2, requestsReconciled: true });
   }, 120000);
   it.each(['', '   '])('rejects truncated native submission output with marker suffix %j', async (suffix) => {
     const result = await run(async () => response([`python -c 'print("COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT${suffix}"); print("x" * 100000)'`]));
@@ -137,5 +143,8 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('fixed upstream m
       return response([repair[calls - 1]!]);
     }, undefined, output);
     expect(result.status).toBe('infrastructure_failed'); expect(result.exitReason).toBe('usage_incomplete'); expect(result.requests).toBe(4); expect(result.usageComplete).toBe(false); await noCandidate(result);
+    // The first start is stored before the HTTP fixture installs the INSERT
+    // failure; later deliveries are lost. A partial ledger cannot reconcile.
+    expect(result.measurement).toMatchObject({ sentRequests: 4, uniqueUsageAttempts: 1, requestsReconciled: false });
   }, 120000);
 });

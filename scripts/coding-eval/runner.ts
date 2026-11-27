@@ -1,3 +1,5 @@
+import { usesOfficialOpenAIResponses } from '@deepfield/base/model/runtime';
+import { createEvaluationMeter, type EvaluationMeasurement } from './measurement.js';
 /** Single-task evaluation composition. All Agent, prompt, budget and file-tool
  * behavior belongs to production; only the trusted execution backend differs. */
 import { randomUUID } from 'node:crypto';
@@ -24,6 +26,11 @@ import { defaultPiRuntime } from '../../apps/desktop/src/worker/agent/pi-default
 import { HostClient } from '../../apps/desktop/src/worker/host-client.js';
 import { createWorkerUsageRuntime } from '../../apps/desktop/src/worker/usage-runtime.js';
 import { configureUsageRecorder } from '../../apps/desktop/src/shared/usage-collection.js';
+import { configureTraceCollector, createTraceCollector } from '@deepfield/base/trace/runtime';
+import type { TraceHealth } from '@deepfield/base/trace';
+import { openTraceStore, type TraceStoreHealth, type TraceTimeline } from '../../apps/desktop/src/main/trace-store.js';
+import { PiModelGateway } from '../../apps/desktop/src/shared/model-gateway.js';
+import { createEvaluationResourceGroup, type EvaluationResourceReport } from './docker-resource-group.js';
 import { createDockerCodingFactory } from './docker-session.js';
 import type { PublicResourceGrant } from '../../apps/desktop/src/main/coding/public-source-resource.js';
 
@@ -36,12 +43,17 @@ export interface CodingEvaluationInput {
   /** Host-reviewed public source bytes, never model-supplied declarations. */
   publicResourceGrants?: readonly PublicResourceGrant[];
   preparedImage: string;
+  runtimeEnvironment?: Readonly<Record<string, string>>;
   dockerHost: string;
   /** Every invocation creates a fresh private userData child here. */
   outputRoot?: string;
   signal?: AbortSignal;
   /** Trusted transport injection for offline integration; Pi and Model remain real. */
   modelFetch?: typeof fetch;
+  /** Same production collaboration policy; auto allows but never forces delegation. */
+  delegation?: 'disabled' | 'auto';
+  /** Required for the current three-way performance comparison. */
+  sharedResources?: boolean;
 }
 export interface CodingEvaluationResult {
   status: 'completed' | 'failed' | 'cancelled' | 'infrastructure_failed';
@@ -53,6 +65,11 @@ export interface CodingEvaluationResult {
   /** Durable records only. Missing records do not imply zero actual requests. */
   usage: UsageAttempt[];
   usageComplete: boolean;
+  measurement?: EvaluationMeasurement;
+  delegation?: 'disabled' | 'auto';
+  trace?: { databasePath: string; rootTraceId?: string; complete: boolean;
+    collectorHealth: TraceHealth; storageHealth: TraceStoreHealth; coverage?: TraceTimeline['coverage'] };
+  resources?: EvaluationResourceReport;
   finalUsageHealth: { worker: UsageDeliveryHealth; main: UsageHealth };
   failure?: { code: 'usage_incomplete' };
   terminal?: InteractiveTerminal;
@@ -74,7 +91,9 @@ export async function runCodingEvaluation(input: CodingEvaluationInput): Promise
   if (running) throw new Error('coding_eval_process_busy');
   input.signal?.throwIfAborted();
   if (!input.problem.trim()) throw new Error('coding_eval_problem_required');
+  if (input.delegation !== undefined && input.delegation !== 'disabled' && input.delegation !== 'auto') throw new Error('coding_eval_delegation_invalid');
   running = true;
+  const meter = createEvaluationMeter(), measuredFetch = meter.wrap(input.modelFetch ?? fetch);
   const cleanups: Array<() => void | Promise<void>> = [];
   try {
     const outputRoot = input.outputRoot ?? tmpdir();
@@ -84,6 +103,15 @@ export async function runCodingEvaluation(input: CodingEvaluationInput): Promise
     const db = openDatabase(databasePath);
     cleanups.push(() => db.close());
     migrate(db);
+    const resources = input.sharedResources ? await createEvaluationResourceGroup({dockerHost:input.dockerHost,image:input.preparedImage}) : undefined;
+    if (resources) cleanups.push(async () => { await resources.close(); });
+    // This runner composes host and worker in one process, so both emit into the
+    // same production collector/store. Full Trace content capture stays off.
+    const tracePath = join(userData, 'trace.sqlite');
+    const traceStore = openTraceStore(tracePath);
+    const traceCollector = createTraceCollector(event => traceStore.record(event));
+    configureTraceCollector(traceCollector);
+    cleanups.push(async () => { await traceCollector.close(); configureTraceCollector(undefined); traceStore.close(); });
     const repositories = createRepositories(db);
     const usageRepository = createUsageRepository(db);
     const mainUsage = createMainUsageRuntime(usageRepository);
@@ -104,13 +132,11 @@ export async function runCodingEvaluation(input: CodingEvaluationInput): Promise
     });
     const client = new AgentWorkerClient(mainEndpoint, { hostHandler: value => host.handleRequest(value) });
     cleanups.push(() => { client.dispose(); host.dispose(); });
-    const piRuntime = defaultPiRuntime();
-    const assembly = createUtilityAssembly({ endpoint: workerEndpoint, hostClient, agentMode: 'pi', allowDelegation: false,
-      piRuntime: { ...piRuntime, createSession(snapshot, observer) {
-        const session = piRuntime.createSession(snapshot, observer);
-        if (!session) throw new Error('coding_eval_model_session_unavailable');
-        return input.modelFetch ? { ...session, streamFn: (model, context, options) => session.streamFn(model, context, { ...options, fetch: input.modelFetch! }) } : session;
-      } },
+    // One transport counts ordinary, child and Compact completion calls alike.
+    const gateway = new PiModelGateway(undefined, measuredFetch);
+    const piRuntime = defaultPiRuntime(gateway);
+    const assembly = createUtilityAssembly({ endpoint: workerEndpoint, hostClient, agentMode: 'pi', allowDelegation: input.delegation === 'auto',
+      piRuntime, modelGateway: gateway,
     });
     cleanups.push(() => assembly.loop.dispose());
     const requestId = randomUUID();
@@ -142,18 +168,20 @@ export async function runCodingEvaluation(input: CodingEvaluationInput): Promise
               // separately preinstalled dependency environments may be omitted.
               if (snapshot.omitted.some(item => item.path !== '.git' && item.reason !== 'dependency_environment')) throw new Error('coding_eval_incomplete_source');
               execution = await openCodingExecution({ snapshot, signal,
-                factory: createDockerCodingFactory({ image: input.preparedImage, dockerHost: input.dockerHost }),
+                factory: createDockerCodingFactory({ image: input.preparedImage, dockerHost: input.dockerHost, ...(input.runtimeEnvironment ? { runtimeEnvironment: input.runtimeEnvironment } : {}), ...(resources ? {resourceGroup:resources} : {}) }),
                 runtime: { executable: '/unused', runtimeRoot: '/unused', kernel: '/unused', supervisor: '/unused', storage: join(userData, 'executions') },
               });
+              meter.ready();
               return execution;
-            });
+            }, usesOfficialOpenAIResponses(request.llm) ? { structuredValidation: true } : undefined);
             input.signal?.throwIfAborted();
             lifecycleOwnsCleanup = true;
             yield* codingTurnLifecycle(() => client.send(bindCodingRequest(request, coding)), async successful => {
               if (!successful || input.signal?.aborted) workspace.cancel(request.requestId);
-              await workspace.end(request.requestId);
+              const published = await workspace.end(request.requestId);
               executionSettled = true;
-            });
+              return published;
+            }, coding?.editable === true ? request.requestId : undefined);
           } finally {
             if (!lifecycleOwnsCleanup) { workspace.cancel(request.requestId); await workspace.end(request.requestId); }
           }
@@ -179,15 +207,25 @@ export async function runCodingEvaluation(input: CodingEvaluationInput): Promise
     catch { usageReadable = false; }
     const healthy = (value: UsageDeliveryHealth) => !value.currentFailure && value.lastErrorCode === null &&
       value.pendingRecords === 0 && value.recoverableRecords === 0 && value.failedRecords === 0 && value.droppedRecords === 0;
-    const usageComplete = usageReadable && healthy(finalUsageHealth.worker) && healthy(finalUsageHealth.main) && !finalUsageHealth.main.degraded &&
+    const resourceFinal = await resources?.close();
+    const measurement = meter.finish(usage);
+    await traceCollector.close();
+    const rootTrace = traceStore.find({ kind: 'request', id: requestId });
+    const timeline = rootTrace ? traceStore.query(rootTrace.rootTraceId) : undefined;
+    const traceHealth = traceCollector.health(), storageHealth = traceStore.health();
+    const traceComplete = !!timeline && traceHealth.failed === 0 && traceHealth.dropped === 0 && storageHealth.failed === 0 && storageHealth.dropped === 0 &&
+      timeline.usageAttemptIds.length === usage.length && usage.every(row => timeline.usageAttemptIds.includes(row.attemptId)) && timeline.coverage.status === 'observed';
+    const usageComplete = measurement.requestsReconciled && usageReadable && healthy(finalUsageHealth.worker) && healthy(finalUsageHealth.main) && !finalUsageHealth.main.degraded &&
       usage.every(record => record.outcome !== 'running' && record.attemptCountStatus === 'complete');
     const last = events.at(-1);
     const view = workspace.result(conversation.id);
     const frozen = execution?.terminal?.status === 'completed' && execution.terminal.stop === 'stopped' && execution.terminal.artifact;
     const status = !usageComplete ? 'infrastructure_failed' : cancellationRequested ? 'cancelled' : last?.type === 'completed' && view && frozen ? 'completed' : 'failed';
     const result: CodingEvaluationResult = { status, requestId, conversationId: conversation.id, userData, databasePath, events,
-      usage, usageComplete, finalUsageHealth, ...(!usageComplete ? { failure: { code: 'usage_incomplete' as const } } : {}),
+      usage, usageComplete, measurement, delegation: input.delegation ?? 'disabled', trace: { databasePath: tracePath, ...(rootTrace ? { rootTraceId: rootTrace.rootTraceId } : {}), complete: traceComplete,
+        collectorHealth: traceHealth, storageHealth, ...(timeline ? { coverage: timeline.coverage } : {}) }, finalUsageHealth, ...(!usageComplete ? { failure: { code: 'usage_incomplete' as const } } : {}),
       ...(execution?.terminal ? { terminal: execution.terminal } : {}),
+      ...(resources && resourceFinal ? {resources:{version:1,limits:resources.limits,final:resourceFinal}} : {}),
     };
     if (status === 'completed' && view && execution?.terminal?.status === 'completed' && execution.terminal.stop === 'stopped' && execution.terminal.artifact) {
       const owner = workspace.candidate(conversation.id, view.taskId);

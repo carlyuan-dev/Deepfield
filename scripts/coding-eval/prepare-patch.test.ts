@@ -9,12 +9,18 @@ import { boundedCommand } from './bounded-command.js';
 import { checkPreparedPaths, prepareCodingImage, type PreparedCodingImage } from './prepare-image.js';
 import { runCodingEvaluation, type CodingEvaluationResult } from './runner.js';
 import { extractModelPatch } from './extract-patch.js';
+import { EXECUTION_MAX_BYTES, EXECUTION_MAX_FILE, EXECUTION_MAX_FILES, EXECUTION_MAX_ENTRIES } from '../../apps/desktop/src/main/execution/limits.js';
+import { createReadStream } from 'node:fs';
+import { openCodingExecution } from '../../apps/desktop/src/main/coding/execution-task.js';
+import { prepareWorkspaceSnapshot } from '../../apps/desktop/src/main/coding/workspace-snapshot.js';
+import { createDockerCodingFactory, DOCKER_CODING_ENVIRONMENT } from './docker-session.js';
 
 const dockerHost = process.env.CODING_DOCKER_HOST ?? process.env.DOCKER_HOST ?? 'unix:///var/run/docker.sock';
 const docker = (args: string[], input?: string) => boundedCommand('docker', args, { env: { DOCKER_HOST: dockerHost }, ...(input ? { input } : {}), timeoutMs: 120000 });
 const profile: LlmRuntimeSnapshot = { id: 'prepare-fixture', configRevisionId: 'prepare-revision', name: 'Synthetic SSE', provider: 'openai', protocol: 'openai_compatible', baseUrl: 'https://fixture.invalid/v1', modelId: 'fixture-model', contextWindow: 128000, apiKey: 'not-a-provider-key' };
 function response(command?: string) {
-  const data = { id: 'synthetic', choices: [{ index: 0, delta: { role: 'assistant', content: command ? '' : 'Claimed patch: untrusted-model.patch', ...(command ? { tool_calls: [{ index: 0, id: 'synthetic-command', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command, timeout: 5 }) } }] } : {}) }, finish_reason: command ? 'tool_calls' : 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } };
+  const tool = command ? { name: 'bash', arguments: JSON.stringify({ command, timeout: 5 }) } : { name: 'finish_coding', arguments: JSON.stringify({ summary: 'Claimed patch: untrusted-model.patch' }) };
+  const data = { id: 'synthetic', choices: [{ index: 0, delta: { role: 'assistant', content: '', tool_calls: [{ index: 0, id: command ? 'synthetic-command' : 'synthetic-finish', type: 'function', function: tool }] }, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } };
   return new Response(`data: ${JSON.stringify(data)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
 }
 it('rejects unsafe portable paths, aliases, modes and complete-tree capacity before materialization', async () => {
@@ -22,10 +28,10 @@ it('rejects unsafe portable paths, aliases, modes and complete-tree capacity bef
   for (const path of ['../outside', '/absolute', '.git/config', 'a:b', 'a\\b', 'trailing.', '.env']) await expect(checkPreparedPaths([{ ...file, path }], [])).rejects.toThrow();
   await expect(checkPreparedPaths([file, { ...file, path: 'SOURCE.py' }], [])).rejects.toThrow();
   await expect(checkPreparedPaths([{ ...file, mode: 0o120000 }], [])).rejects.toThrow();
-  await expect(checkPreparedPaths([{ ...file, bytes: 1024 * 1024 + 1 }], [])).rejects.toThrow();
-  await expect(checkPreparedPaths(Array.from({ length: 1001 }, (_, index) => ({ ...file, path: `f${index}` })), [])).rejects.toThrow();
-  await expect(checkPreparedPaths(Array.from({ length: 9 }, (_, index) => ({ ...file, path: `f${index}`, bytes: 1024 * 1024 })), [])).rejects.toThrow();
-  await expect(checkPreparedPaths([], Array.from({ length: 8193 }, (_, index) => `d${index}`))).rejects.toThrow();
+  await expect(checkPreparedPaths([{ ...file, bytes: EXECUTION_MAX_FILE + 1 }], [])).rejects.toThrow();
+  await expect(checkPreparedPaths(Array.from({ length: EXECUTION_MAX_FILES + 1 }, (_, index) => ({ ...file, path: `f${index}` })), [])).rejects.toThrow();
+  await expect(checkPreparedPaths(Array.from({ length: Math.floor(EXECUTION_MAX_BYTES / EXECUTION_MAX_FILE) + 1 }, (_, index) => ({ ...file, path: `f${index}`, bytes: EXECUTION_MAX_FILE })), [])).rejects.toThrow();
+  await expect(checkPreparedPaths([], Array.from({ length: EXECUTION_MAX_ENTRIES + 1 }, (_, index) => `d${index}`))).rejects.toThrow();
 });
 
 it('validates actual public source bytes before materialization, retaining exact reviewed resources only', async () => {
@@ -41,6 +47,9 @@ it('validates actual public source bytes before materialization, retaining exact
   await expect(checkPreparedPaths([file('cacert.pem', changed)], [], { read: async () => changed })).rejects.toThrow('source_protected');
   await expect(checkPreparedPaths([file('.ssh/cacert.pem', pem)], ['.ssh'], { read })).rejects.toThrow('source_path');
   await expect(checkPreparedPaths([file('other/.env', env)], ['other'], { grants: [grant], read: async () => env })).rejects.toThrow('source_protected');
+  let reads = 0;
+  await expect(checkPreparedPaths([{ ...certFile, bytes: 1024 * 1024 + 1 }], [], { read: async () => { reads++; return pem; } })).rejects.toThrow('source_protected');
+  expect(reads).toBe(0);
 });
 
 describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('trusted image/source preparation and scored patch roundtrip (real Docker, synthetic SSE)', () => {
@@ -79,6 +88,55 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('trusted image/so
     expect(output).toContain('sanitized-baseline-ok'); expect(output).toContain('100644 blob'); expect(output).toContain('100755 blob');
     await expect(extractModelPatch(result, prepared)).rejects.toThrow('coding_eval_patch_empty');
   }, 120000);
+  it('prepares baseline links, repairs their target and exports the same legal patch for both agents', async () => {
+    const tag = `deepfield-prepare-links:${crypto.randomUUID()}`; ownedImages.push(tag);
+    await docker(['build', '--platform=linux/amd64', '--network=none', '--pull=false', '-t', tag, '-'], `FROM ${prepared.agentImageTag}\nRUN cd /testbed && ln -s calc.py alias.py && ln -s tests checks && git add . && git -c user.name=fixture -c user.email=fixture@example.invalid commit -m links\n`);
+    const commit = (await docker(['run', '--rm', '--network', 'none', '--entrypoint', '/usr/bin/git', tag, '-C', '/testbed', 'rev-parse', 'HEAD'])).toString().trim();
+    const linked = await prepareCodingImage({ officialImage: tag, baseCommit: commit, storage: root, dockerHost }); ownedImages.push(linked.agentImageTag);
+    expect(linked.links).toEqual([{ path: 'alias.py', target: 'calc.py' }, { path: 'checks', target: 'tests' }]);
+    const result = await evaluate(`python -c 'from pathlib import Path; p=Path("calc.py"); p.write_text(p.read_text().replace("return 1", "return 42"))' && python -c 'from alias import answer; assert answer() == 42' && test -f checks/test_existing.py`, linked);
+    expect(result.status).toBe('completed');
+    const patch = (await extractModelPatch(result, linked))!;
+    expect(patch.changedPaths).toEqual(['calc.py']);
+    const { validateMiniSubmission } = await import('./mini-patch.js');
+    expect(await validateMiniSubmission(await readFile(patch.path), linked, root)).toMatchObject({ changedPaths: ['calc.py'], candidateDigest: patch.candidateDigest });
+  }, 120000);
+  it('prepares and executes 80MiB of tracked random source beyond old output and Git limits with exact hashes', async () => {
+    const tag = `deepfield-prepare-large:${crypto.randomUUID()}`; ownedImages.push(tag);
+    const program = "from pathlib import Path\nimport os\np=Path('/testbed')\nfor index in range(2):\n f=(p/('resource-%s.bin'%index)).open('wb')\n for _ in range(640): f.write(os.urandom(65536))\n f.close()\n (p/('resource-%s.bin'%index)).chmod(0o644)\n(p/'empty').mkdir(); (p/'empty').chmod(0o750)";
+    await docker(['build', '--platform=linux/amd64', '--network=none', '--pull=false', '-t', tag, '-'], `FROM ${image}\nRUN ${JSON.stringify(['/usr/bin/python3', '-I', '-S', '-c', program])}\nRUN cd /testbed && git add --force -- resource-0.bin resource-1.bin && git -c user.name=fixture -c user.email=fixture@example.invalid commit -m large\n`);
+    const commit = (await docker(['run', '--rm', '--network', 'none', '--entrypoint', '/usr/bin/git', tag, '-C', '/testbed', 'rev-parse', 'HEAD'])).toString().trim();
+    const started = Date.now();
+    const large = await prepareCodingImage({ officialImage: tag, baseCommit: commit, storage: root, dockerHost }); ownedImages.push(large.agentImageTag);
+    const expected = new Map((await docker(['run', '--rm', '--network', 'none', '--read-only', '--entrypoint', '/bin/bash', tag, '-c', 'cd /testbed && sha256sum resource-0.bin resource-1.bin'])).toString().trim().split('\n').map(line => { const [hash, path] = line.split(/\s+/u); return [path!, hash!]; }));
+    for (const path of expected.keys()) {
+      const file = large.files.find(row => row.path === path)!;
+      expect(file.bytes).toBe(40 * 1024 * 1024); expect(file.mode).toBe(0o100644);
+      const actual = createHash('sha256');
+      for await (const part of createReadStream(join(large.sourceDirectory, path), { highWaterMark: 65536 })) actual.update(part);
+      expect(actual.digest('hex')).toBe(expected.get(path)); expect(file.sha256).toBe(expected.get(path));
+    }
+    expect(large.directoryModes?.empty).toBe(0o750); expect((await lstat(join(large.sourceDirectory, 'empty'))).mode & 0o777).toBe(0o750);
+    expect(large.files.map(row => row.path)).toEqual([...prepared.files.map(row => row.path), 'resource-0.bin', 'resource-1.bin'].sort());
+    const checked = (await docker(['run', '--rm', '--network', 'none', '--read-only', '--memory', '256m', '--memory-swap', '256m', '--entrypoint', '/bin/bash', large.agentImageId, '-c', `cd /testbed && test "$(git rev-list --all --count)" = 1 && test -z "$(git remote)" && ! git cat-file -e ${commit} && test "$(stat -c %a empty)" = 750 && sha256sum resource-0.bin resource-1.bin`])).toString();
+    for (const digest of expected.values()) expect(checked).toContain(digest);
+    const runtimeStorage = await mkdtemp(join(root, 'large-runtime-'));
+    const snapshot = await prepareWorkspaceSnapshot({ source: large.sourceDirectory, storage: runtimeStorage, forbiddenRoots: [] });
+    const task = await openCodingExecution({ snapshot, signal: new AbortController().signal, factory: createDockerCodingFactory({ image: large.agentImageId, dockerHost }),
+      runtime: { executable: '/unused', runtimeRoot: '/unused', kernel: '/unused', supervisor: '/unused', storage: runtimeStorage } });
+    try {
+      const tree = await task.checkpoint();
+      for (const [path, digest] of expected) expect(tree.entries.find(row => row.path === path)?.sha256).toBe(digest);
+      await task.close(); expect(task.terminal).toMatchObject({ status: 'completed', stop: 'stopped' });
+      for (const [path, digest] of expected) {
+        const file = task.terminal!.artifact!.files.find(row => row.path === path)!;
+        const actual = createHash('sha256');
+        for await (const part of createReadStream(join(task.terminal!.artifact!.storagePath, file.object), { highWaterMark: 65536 })) actual.update(part);
+        expect(actual.digest('hex')).toBe(digest);
+      }
+    } finally { await task.cancel(); }
+    console.info('streamed image source preparation', { bytes: 80 * 1024 * 1024, elapsedMs: Date.now() - started, environment: DOCKER_CODING_ENVIRONMENT });
+  }, 180000);
   it('extracts added/modified/deleted text from the full frozen candidate and applies it exactly to another base', async () => {
     const command = `python -c 'from pathlib import Path; p=Path("calc.py"); p.write_text(p.read_text().replace("return 1", "return 42")); Path("notes data.txt").write_text("new notes\\n"); Path("old.txt").unlink()' && python -c 'from calc import answer; assert answer() == 42'`;
     const result = await evaluate(command);
@@ -129,7 +187,14 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('trusted image/so
     expect(result.status).toBe('completed');
     await expect(extractModelPatch(result, incompatible)).rejects.toThrow('coding_eval_patch_roundtrip_mismatch');
   }, 120000);
-  it.each(['chmod +x calc.py', 'echo executable > new-script; chmod +x new-script', 'ln -s /etc/passwd unsafe-link'])('withholds unsupported candidate before patch extraction: %s', async command => {
+  it.each(['chmod +x calc.py', 'echo executable > new-script; chmod +x new-script'])('preserves internal executable metadata but withholds its scoring patch: %s', async command => {
+    const result = await evaluate(command);
+    expect(result.status).toBe('completed');
+    expect(result.candidate?.changeSet.excluded).toContainEqual({path:command.startsWith('chmod')?'calc.py':'new-script',reason:'permissions'});
+    await expect(extractModelPatch(result, prepared)).rejects.toThrow('coding_eval_candidate_unsupported');
+  }, 120000);
+  it('withholds an unsafe link before patch extraction', async () => {
+    const command = 'ln -s /etc/passwd unsafe-link';
     const result = await evaluate(command);
     expect(result.status).toBe('failed'); expect(result.candidate).toBeUndefined();
     expect(result.terminal).toMatchObject({ status: 'failed', stop: 'stopped' });
@@ -138,14 +203,27 @@ describe.skipIf(process.env.CODING_DOCKER_INTEGRATION !== '1')('trusted image/so
   it.each([
     ['symbolic-link', 'ln -s /etc/passwd /testbed/source-link', 'coding_eval_source_entry_unsupported'],
     ['hard-link', 'ln /testbed/calc.py /testbed/hard-link', 'coding_eval_source_entry_unsupported'],
-    ['oversized-file', '/usr/bin/python3 -c "from pathlib import Path; Path(\'/testbed/large\').write_bytes(b\'x\' * (1024*1024+1))"', 'coding_eval_source_capacity'],
+    ['oversized-file', `/usr/bin/python3 -c "open('/testbed/large','wb').truncate(${EXECUTION_MAX_FILE + 1})"`, 'coding_eval_source_capacity'],
     ['scorer-assets', 'echo scorer-patch > /tmp/patch.diff', 'coding_eval_scoring_material_present'],
   ])('rejects unsafe image preparation without trimming source: %s', async (_name, command, reason) => {
     const tag = `deepfield-prepare-unsafe:${crypto.randomUUID()}`; ownedImages.push(tag);
     await docker(['build', '--platform=linux/amd64', '--network=none', '--pull=false', '-t', tag, '-'], `FROM ${image}\nRUN ${command}\n`);
     await expect(prepareCodingImage({ officialImage: tag, baseCommit, storage: root, dockerHost })).rejects.toThrow(reason);
   }, 120000);
-  it('rejects the complete official Sympy image above production capacity without selecting a subtree', async () => {
-    await expect(prepareCodingImage({ officialImage: 'swebench/sweb.eval.x86_64.sympy_1776_sympy-20590:latest', baseCommit: 'cffd4e0f86fefd4802349a9f9b19ed70934ea354', storage: root, dockerHost })).rejects.toThrow('coding_eval_source_capacity');
+  it('rejects a complete tree above the current total capacity without selecting a subtree', async () => {
+    const tag = `deepfield-prepare-total:${crypto.randomUUID()}`; ownedImages.push(tag);
+    const program = `from pathlib import Path\nfor index in range(${Math.floor(EXECUTION_MAX_BYTES / EXECUTION_MAX_FILE) + 1}):\n with Path('/testbed/over-%s.bin'%index).open('wb') as output: output.truncate(${EXECUTION_MAX_FILE})`;
+    await docker(['build', '--platform=linux/amd64', '--network=none', '--pull=false', '-t', tag, '-'], `FROM ${image}\nRUN ${JSON.stringify(['/usr/bin/python3', '-I', '-S', '-c', program])}\n`);
+    await expect(prepareCodingImage({ officialImage: tag, baseCommit, storage: root, dockerHost })).rejects.toThrow('coding_eval_source_capacity');
   }, 120000);
+});
+
+it('admits baseline internal file and directory links while rejecting unsafe targets and alias-owned children', async () => {
+  const file={path:'src/calc.py',bytes:1,sha256:'0'.repeat(64),mode:0o100644};
+  const links=[{path:'calc.py',target:'src/calc.py'},{path:'alias',target:'src'}];
+  await expect(checkPreparedPaths([file],['src'],undefined,links)).resolves.toBeUndefined();
+  for(const target of ['/etc/passwd','../outside','.git/config','.env','missing','calc.py']) {
+    await expect(checkPreparedPaths([file],['src'],undefined,[{path:'calc.py',target}])).rejects.toThrow();
+  }
+  await expect(checkPreparedPaths([file,{...file,path:'alias/other.py'}],['src'],undefined,links)).rejects.toThrow();
 });

@@ -1,5 +1,6 @@
 /** Local calibration only: reuse the authorized desktop profile without writing
  * decrypted credentials to files, command arguments, or evaluation output. */
+import { createHash } from 'node:crypto';
 import { cp, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ElectronApplication } from '@playwright/test';
@@ -7,7 +8,7 @@ import type { LlmRuntimeSnapshot } from '@deepfield/contracts';
 import { ProfileStore } from '../../apps/desktop/src/main/profile-store.js';
 import { createElectronUserData, cleanupElectronUserData, launchElectronE2E } from '../../tests/e2e/electron-launch.js';
 
-export async function loadLocalEvaluationProfile(profileRoot: string, executablePath: string): Promise<LlmRuntimeSnapshot> {
+export async function loadLocalEvaluationProfile(profileRoot: string, executablePath: string, selection?: { profileId: string; modelId?: string }): Promise<LlmRuntimeSnapshot> {
   const directory = createElectronUserData();
   let app: ElectronApplication | undefined;
   const secrets = new Map<string, string>();
@@ -29,6 +30,14 @@ export async function loadLocalEvaluationProfile(profileRoot: string, executable
       set: (key, value) => { secrets.set(key, value); }, delete: key => { secrets.delete(key); },
     });
     await store.initialize();
+    if (selection) {
+      // Activation changes only the disposable copy, preserving the stored revision.
+      await store.activateLlmProfile(selection.profileId);
+      const selected = await store.resolveActiveLlm();
+      if (!selection.modelId || selection.modelId === selected.modelId) return selected;
+      const { apiKey: _secret, ...identity } = selected;
+      return { ...selected, modelId: selection.modelId, configRevisionId: `eval-${createHash('sha256').update(JSON.stringify({ ...identity, modelId: selection.modelId })).digest('hex')}` };
+    }
     return await store.resolveActiveLlm();
   } finally {
     secrets.clear();

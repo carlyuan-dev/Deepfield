@@ -15,6 +15,14 @@ from minisweagent.exceptions import FormatError, LimitsExceeded, TimeExceeded, U
 from minisweagent.models.utils.actions_toolcall import BASH_TOOL, parse_toolcall_actions, format_toolcall_observation_messages
 from minisweagent.models.utils.retry import retry
 
+responses_api = initial.get('modelApi') == 'responses'
+if responses_api:
+    from minisweagent.models.utils.actions_toolcall_response import (
+        BASH_TOOL_RESPONSE_API, finish_reason_from_responses_api,
+        parse_toolcall_actions_response,
+        format_toolcall_observation_messages as format_response_observations,
+    )
+
 logging.getLogger('minisweagent').handlers = [logging.NullHandler()]
 logging.basicConfig(stream=sys.stderr, level=logging.ERROR)
 config = yaml.safe_load((Path(initial['miniRoot']) / 'src/minisweagent/config/benchmarks/swebench.yaml').read_text())
@@ -43,13 +51,27 @@ def rpc(method, payload):
 class NonRetryable(Exception):
     pass
 
+def prepare_response_messages(messages):
+    # Same stateless flattening as pinned LitellmResponseModel._prepare_messages_for_api;
+    # importing that transport would add its optional litellm dependency to this relay.
+    return [{k: v for k, v in item.items() if k != 'extra'}
+            for message in messages
+            for item in (message.get('output', []) if message.get('object') == 'response' else [message])]
+
 class RelayModel:
     def __init__(self):
         self.config = dict(config['model'], model_name=initial['modelName'])
     def query(self, messages, **kwargs):
         for attempt in retry(logger=logging.getLogger('mini-model'), abort_exceptions=[NonRetryable, LimitsExceeded, TimeExceeded, UserInterruption]):
             with attempt:
-                response = rpc('model', dict(decision=agent.n_calls, messages=[{k: v for k, v in msg.items() if k != 'extra'} for msg in messages], tools=[BASH_TOOL]))
+                response = rpc('model', dict(decision=agent.n_calls, messages=prepare_response_messages(messages) if responses_api else [{k: v for k, v in msg.items() if k != 'extra'} for msg in messages], tools=[BASH_TOOL_RESPONSE_API] if responses_api else [BASH_TOOL]))
+        if responses_api:
+            try:
+                actions = parse_toolcall_actions_response(response['output'], format_error_template=self.config['format_error_template'], template_kwargs={'finish_reason': finish_reason_from_responses_api(response)})
+            except FormatError as error:
+                error.messages[0].setdefault('extra', {})['response'] = response
+                raise
+            return dict(response, extra=dict(actions=actions, response=response))
         choice = response['choices'][0]
         tool_calls = [SimpleNamespace(id=item['id'], function=SimpleNamespace(**item['function'])) for item in choice['message'].get('tool_calls', [])]
         try:
@@ -61,7 +83,8 @@ class RelayModel:
     def format_message(self, **kwargs):
         return kwargs
     def format_observation_messages(self, message, outputs, template_vars=None):
-        return format_toolcall_observation_messages(actions=message.get('extra', {}).get('actions', []), outputs=outputs, observation_template=self.config['observation_template'], template_vars=template_vars)
+        formatter = format_response_observations if responses_api else format_toolcall_observation_messages
+        return formatter(actions=message.get('extra', {}).get('actions', []), outputs=outputs, observation_template=self.config['observation_template'], template_vars=template_vars)
     def get_template_vars(self, **kwargs):
         return self.config
     def serialize(self):

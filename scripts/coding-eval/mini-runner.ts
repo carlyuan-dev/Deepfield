@@ -1,3 +1,4 @@
+import { createEvaluationMeter, type EvaluationMeasurement } from './measurement.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -17,6 +18,7 @@ import { createDockerCodingFactory } from './docker-session.js';
 import { boundedCommand } from './bounded-command.js';
 import type { PreparedCodingImage } from './prepare-image.js';
 import { createMiniModelTransport, MiniRpcError, redactMiniValue } from './mini-model.js';
+import { createEvaluationResourceGroup, type EvaluationResourceGroup, type EvaluationResourceReport } from './docker-resource-group.js';
 
 export const MINI_COMMIT = '04d809ceab9df28f9adaed044884180159172930';
 export const MINI_LIMITS = Object.freeze({ decisions: 32, requests: 40, reservedFinalDecisions: 1, reservedFinalRequests: 1, commands: 40, tools: 120, commandSeconds: 30, workMs: 19 * 60000, totalMs: 20 * 60000, patchBytes: 65536 });
@@ -25,6 +27,7 @@ export interface MiniEvaluationInput {
   miniRoot: string; python: string; profile: LlmRuntimeSnapshot; problem: string;
   prepared: PreparedCodingImage; dockerHost: string; outputRoot?: string;
   signal?: AbortSignal; modelFetch?: typeof fetch;
+  sharedResources?: boolean;
 }
 export interface MiniEvaluationResult {
   kind: 'mini-swe-agent'; status: 'completed' | 'failed' | 'cancelled' | 'infrastructure_failed';
@@ -32,6 +35,8 @@ export interface MiniEvaluationResult {
   provenance: { commit: string; sourceHashes: Record<string, string>; templateHash: string; renderedPromptHash: string | null; miniVersion: string | null };
   model: Record<string, unknown>; limits: typeof MINI_LIMITS;
   decisions: number; requests: number; tools: number; commands: number;
+  measurement?: EvaluationMeasurement;
+  resources?: EvaluationResourceReport;
   usage: UsageAttempt[]; usageComplete: boolean; finalUsageHealth: UsageHealth;
   terminal?: InteractiveTerminal;
   submissionValidation?: { status: 'accepted' | 'rejected'; error?: string; changedPaths?: string[] };
@@ -53,9 +58,10 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 export async function runMiniEvaluation(input: MiniEvaluationInput): Promise<MiniEvaluationResult> {
   input.signal?.throwIfAborted();
   if (!input.problem.trim()) throw new Error('mini_problem_required');
+  const meter = createEvaluationMeter();
   const commit = (await boundedCommand('git', ['-C', input.miniRoot, 'rev-parse', 'HEAD'])).toString().trim();
   if (commit !== MINI_COMMIT || (await boundedCommand('git', ['-C', input.miniRoot, 'status', '--porcelain', '--untracked-files=no'])).length) throw new Error('mini_source_not_frozen');
-  const files = ['src/minisweagent/agents/default.py', 'src/minisweagent/config/benchmarks/swebench.yaml', 'src/minisweagent/models/utils/actions_toolcall.py', 'src/minisweagent/models/utils/retry.py', 'src/minisweagent/environments/docker.py'];
+  const files = ['src/minisweagent/agents/default.py', 'src/minisweagent/config/benchmarks/swebench.yaml', 'src/minisweagent/models/utils/actions_toolcall.py', 'src/minisweagent/models/litellm_response_model.py', 'src/minisweagent/models/utils/actions_toolcall_response.py', 'src/minisweagent/models/utils/retry.py', 'src/minisweagent/environments/docker.py'];
   const sourceHashes: Record<string, string> = {};
   for (const path of files) sourceHashes[path] = digest(await readFile(join(input.miniRoot, path)));
   await mkdir(input.outputRoot ?? tmpdir(), { recursive: true, mode: 0o700 });
@@ -65,6 +71,7 @@ export async function runMiniEvaluation(input: MiniEvaluationInput): Promise<Min
   const repository = createUsageRepository(db), usageRuntime = createMainUsageRuntime(repository);
   const workspace = new CodingWorkspaceHost(join(userData, 'coding'), [userData], id => id === conversationId, input.prepared.publicResourceGrants);
   let execution: Awaited<ReturnType<typeof openCodingExecution>> | undefined;
+  let resources: EvaluationResourceGroup | undefined;
   let child: ReturnType<typeof spawn> | undefined;
   let done: any, decisions = 0, tools = 0, commands = 0, budgetReason: string | undefined, bridgeFailure: string | undefined;
   let handler: Promise<void> = Promise.resolve();
@@ -76,15 +83,17 @@ export async function runMiniEvaluation(input: MiniEvaluationInput): Promise<Min
   const cancel = () => stop('cancelled');
   input.signal?.addEventListener('abort', cancel, { once: true });
   try {
+    if (input.sharedResources) resources = await createEvaluationResourceGroup({dockerHost:input.dockerHost,image:input.prepared.agentImageId});
     const model = createMiniModelTransport({ profile: input.profile, requestId, recorder: usageRuntime.recorder, signal: controller.signal,
-      ...(input.modelFetch ? { fetcher: input.modelFetch } : {}) });
+      fetcher: meter.wrap(input.modelFetch ?? fetch) });
     await mkdir(join(userData, 'mini-config'), { mode: 0o700 });
     await workspace.initialize(); await workspace.choose(conversationId, async () => input.prepared.sourceDirectory);
     input.signal?.throwIfAborted();
     await workspace.begin(requestId, conversationId, async (snapshot, signal) => {
-      execution = await openCodingExecution({ snapshot, signal, factory: createDockerCodingFactory({ image: input.prepared.agentImageId, dockerHost: input.dockerHost }),
+      execution = await openCodingExecution({ snapshot, signal, factory: createDockerCodingFactory({ image: input.prepared.agentImageId, dockerHost: input.dockerHost, ...(input.prepared.runtimeEnvironment ? { runtimeEnvironment: input.prepared.runtimeEnvironment } : {}), ...(resources ? {resourceGroup:resources} : {}) }),
         runtime: { executable: '/unused', runtimeRoot: '/unused', kernel: '/unused', supervisor: '/unused', storage: join(userData, 'executions') } }); return execution;
     });
+    meter.ready();
     if (controller.signal.aborted) throw new MiniRpcError('cancelled');
     timers.push(setTimeout(() => stop('time_budget_exhausted'), MINI_LIMITS.workMs), setTimeout(() => stop('time_budget_exhausted'), MINI_LIMITS.totalMs));
     const bridge = fileURLToPath(new URL('./mini-bridge.py', import.meta.url)); sourceHashes['adapter/mini-bridge.py'] = digest(await readFile(bridge));
@@ -140,7 +149,7 @@ export async function runMiniEvaluation(input: MiniEvaluationInput): Promise<Min
     child.stderr!.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-8000); });
     child.stdin!.on('error', () => { if (!controller.signal.aborted && !done) { bridgeFailure = 'mini_bridge_input_failed'; stop(bridgeFailure); } });
     const exited = new Promise<number | null>((resolve, reject) => { child!.once('error', reject); child!.once('close', resolve); });
-    send({ miniRoot: input.miniRoot, modelName: input.profile.modelId, problem: input.problem });
+    send({ miniRoot: input.miniRoot, modelName: input.profile.modelId, modelApi: model.api, problem: input.problem });
     const code = await exited; await handler;
     if ((code !== 0 || !done || pending.trim()) && !budgetReason) bridgeFailure ??= 'mini_bridge_incomplete';
     if (stderr) await writeFile(join(userData, 'bridge.stderr.txt'), redactMiniValue(stderr, input.profile.apiKey), { mode: 0o600 });
@@ -168,12 +177,15 @@ export async function runMiniEvaluation(input: MiniEvaluationInput): Promise<Min
     await workspace.end(requestId);
     const view = workspace.result(conversationId), terminal = execution?.terminal;
     const successful = eligible && terminal?.status === 'completed' && terminal.stop === 'stopped' && terminal.artifact && view;
-    const status = !usageComplete ? 'infrastructure_failed' : bridgeFailure ? 'infrastructure_failed' : input.signal?.aborted ? 'cancelled' : successful ? 'completed' : 'failed';
-    const result: MiniEvaluationResult = { kind: 'mini-swe-agent', status, exitReason: !usageComplete ? 'usage_incomplete' : bridgeFailure ?? budgetReason ?? (submissionValidation?.status === 'rejected' ? 'mini_patch_rejected' : undefined) ?? (successful ? 'Submitted' : done?.outcome?.exit_status ?? 'mini_failed'),
+    const resourceFinal = await resources?.close();
+    const measurement = meter.finish(usage);
+    const status = !usageComplete || !measurement.requestsReconciled ? 'infrastructure_failed' : bridgeFailure ? 'infrastructure_failed' : input.signal?.aborted ? 'cancelled' : successful ? 'completed' : 'failed';
+    const result: MiniEvaluationResult = { kind: 'mini-swe-agent', status, exitReason: !usageComplete || !measurement.requestsReconciled ? 'usage_incomplete' : bridgeFailure ?? budgetReason ?? (submissionValidation?.status === 'rejected' ? 'mini_patch_rejected' : undefined) ?? (successful ? 'Submitted' : done?.outcome?.exit_status ?? 'mini_failed'),
       requestId, conversationId, userData, provenance: { commit: MINI_COMMIT, sourceHashes, templateHash: sourceHashes[files[1]!]!, renderedPromptHash: done?.trajectory?.messages ? digest(JSON.stringify(done.trajectory.messages.slice(0, 2))) : null, miniVersion: done?.miniVersion ?? null },
-      model: { provider: input.profile.provider, modelId: input.profile.modelId, profileId: input.profile.id, configRevisionId: input.profile.configRevisionId, protocol: input.profile.protocol, parameters: model.parameters, temperature: 'unset', retries: 'upstream-tenacity-default', pricing: 'unpriced' },
-      limits: MINI_LIMITS, decisions, requests: model.attempts, tools, commands, usage, usageComplete, finalUsageHealth: health, ...(submissionValidation ? { submissionValidation } : {}), ...(terminal ? { terminal } : {}) };
-    if (successful && terminal.artifact && view) {
+      model: { provider: input.profile.provider, modelId: input.profile.modelId, profileId: input.profile.id, configRevisionId: input.profile.configRevisionId, protocol: input.profile.protocol, api: model.api, parameters: model.parameters, temperature: 'unset', retries: 'upstream-tenacity-default', pricing: 'unpriced' },
+      measurement, limits: MINI_LIMITS, decisions, requests: model.attempts, tools, commands, usage, usageComplete: usageComplete && measurement.requestsReconciled, finalUsageHealth: health, ...(submissionValidation ? { submissionValidation } : {}), ...(terminal ? { terminal } : {}) };
+    if (resources && resourceFinal) result.resources = {version:1,limits:resources.limits,final:resourceFinal};
+    if (status === 'completed' && successful && terminal.artifact && view) {
       result.fullSnapshot = { artifact: terminal.artifact, changeSet: workspace.candidate(conversationId, view.taskId).changeSet };
       const path = join(userData, 'model.patch');
       await writeFile(path, submission, { flag: 'wx', mode: 0o400 });
@@ -187,7 +199,10 @@ export async function runMiniEvaluation(input: MiniEvaluationInput): Promise<Min
     for (const timer of timers) clearTimeout(timer);
     input.signal?.removeEventListener('abort', cancel);
     controller.abort(); child?.kill('SIGTERM');
-    await workspace.dispose(); await handler;
-    await usageRuntime.shutdown(); db.close();
+    const cleanupErrors: unknown[] = [];
+    for (const close of [() => workspace.dispose(), () => handler, () => resources?.close(), () => usageRuntime.shutdown(), () => db.close()]) {
+      try { await close(); } catch (error) { cleanupErrors.push(error); }
+    }
+    if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'mini_eval_cleanup_failed');
   }
 }

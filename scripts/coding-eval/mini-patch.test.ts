@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -40,7 +40,7 @@ it.each([
  ['unsafe','diff --git a/../outside b/../outside\nnew file mode 100644\n--- /dev/null\n+++ b/../outside\n@@ -0,0 +1 @@\n+outside\n'],
 ])('rejects original Submitted %s changes',async(name, patch)=>{
  const {root,prepared}=await fixture();
- await expect(validateMiniSubmission(Buffer.from(good+patch),prepared,root)).rejects.toThrow(name === 'cache' ? 'mini_patch_generated_cache' : name === 'symlink' ? 'mini_patch_index_invalid' : name === 'unsafe' ? 'coding_eval_command_failed' : 'mini_patch_protected');
+ await expect(validateMiniSubmission(Buffer.from(good+patch),prepared,root)).rejects.toThrow(name === 'cache' ? 'mini_patch_generated_cache' : name === 'symlink' ? 'workspace_links_changed' : name === 'unsafe' ? 'coding_eval_command_failed' : 'mini_patch_protected');
  expect(await readFile(join(prepared.sourceDirectory,'fixtures/.env'),'utf8')).toBe('FIXTURE=public\n');
 });
 
@@ -49,9 +49,54 @@ it('rejects a small compressed binary patch that expands beyond the file size li
   const env={GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'};
   await boundedCommand('git',['init','--bare','--template=/dev/null',repository],{env});
   const git=(args:string[],input?:Buffer)=>boundedCommand('git',[`--git-dir=${repository}`,...args],{env,...(input?{input}:{})});
-  const blob=(await git(['hash-object','-w','--stdin'],Buffer.alloc(1024*1024+1))).toString().trim();
+  const baseline=Buffer.alloc(64*1024*1024);
+  await writeFile(join(prepared.sourceDirectory,'large.bin'),baseline);
+  prepared.files.push({path:'large.bin',bytes:baseline.length,sha256:createHash('sha256').update(baseline).digest('hex'),mode:0o100644});
+  prepared.sourceDigest=sourceDigest(prepared.files);await writeFile(join(root,'prepared.json'),JSON.stringify(prepared));
+  const before=(await git(['hash-object','-w','--stdin'],baseline)).toString().trim();
+  await git(['update-index','--add','--cacheinfo',`100644,${before},large.bin`]);
+  const tree=(await git(['write-tree'])).toString().trim();
+  const blob=(await git(['hash-object','-w','--stdin'],Buffer.alloc(64*1024*1024+1))).toString().trim();
   await git(['update-index','--add','--cacheinfo',`100644,${blob},large.bin`]);
-  const patch=await git(['diff','--cached','--binary','--no-ext-diff','--no-textconv']);
+  const patch=await git(['diff','--cached','--binary','--no-ext-diff','--no-textconv',tree]);
   expect(patch.length).toBeLessThan(65536);
   await expect(validateMiniSubmission(patch,prepared,root)).rejects.toThrow('coding_eval_source_capacity');
+});
+
+it.each([
+ 'diff --git a/calc.py b/calc.py\nold mode 100644\nnew mode 100755\n',
+ 'diff --git a/new-script b/new-script\nnew file mode 100755\n--- /dev/null\n+++ b/new-script\n@@ -0,0 +1 @@\n+echo ready\n',
+])('rejects executable permission changes from a submitted patch',async patch=>{
+ const {root,prepared}=await fixture();
+ await expect(validateMiniSubmission(Buffer.from(patch),prepared,root)).rejects.toThrow('mini_patch_permissions');
+});
+
+async function linkedFixture(){
+ const f=await fixture();
+ f.prepared.links=[{path:'alias.py',target:'calc.py'}];
+ await symlink('calc.py',join(f.prepared.sourceDirectory,'alias.py'));
+ f.prepared.sourceDigest=createHash('sha256').update(JSON.stringify({files:f.prepared.files,links:f.prepared.links})).digest('hex');
+ await writeFile(join(f.root,'prepared.json'),JSON.stringify(f.prepared));return f;
+}
+it('preserves baseline internal links while validating target edits selected by mini',async()=>{
+ const {root,prepared}=await linkedFixture();
+ expect(await validateMiniSubmission(Buffer.from(good),prepared,root)).toEqual({changedPaths:['calc.py'],candidateDigest:sourceDigest(prepared.files.map(file=>file.path==='calc.py'?{...file,bytes:Buffer.byteLength('answer = 42\n'),sha256:createHash('sha256').update('answer = 42\n').digest('hex')}:file),prepared.links)});
+});
+it.each([
+ 'diff --git a/alias.py b/alias.py\ndeleted file mode 120000\n--- a/alias.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-calc.py\n\\ No newline at end of file\n',
+ 'diff --git a/alias.py b/alias.py\n--- a/alias.py\n+++ b/alias.py\n@@ -1 +1 @@\n-calc.py\n\\ No newline at end of file\n+fixtures/.env\n\\ No newline at end of file\n',
+])('rejects deleted or redirected baseline internal links from mini',async patch=>{
+ const {root,prepared}=await linkedFixture();
+ await expect(validateMiniSubmission(Buffer.from(good+patch),prepared,root)).rejects.toThrow();
+});
+
+it('rejects deleting the target of an unchanged baseline link',async()=>{
+ const {root,prepared}=await linkedFixture();
+ const patch='diff --git a/calc.py b/calc.py\ndeleted file mode 100644\n--- a/calc.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-answer = 1\n';
+ await expect(validateMiniSubmission(Buffer.from(patch),prepared,root)).rejects.toThrow('workspace_link_invalid');
+});
+it('rejects a mutated source link even when prepared metadata remains unchanged',async()=>{
+ const {root,prepared}=await linkedFixture();
+ await unlink(join(prepared.sourceDirectory,'alias.py'));await symlink('fixtures/.env',join(prepared.sourceDirectory,'alias.py'));
+ await expect(validateMiniSubmission(Buffer.from(good),prepared,root)).rejects.toThrow('coding_eval_source_link_changed');
 });
