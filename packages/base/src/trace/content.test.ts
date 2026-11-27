@@ -69,3 +69,19 @@ it("rejects reauthorization and never evaluates new bodies once shutdown starts"
   expect(collector.health().pendingBytes).toBe(0);
   finish?.();
 });
+
+it("preserves composite tool-call references in content while keeping other identifiers and bounds strict", async () => {
+  const records: string[] = [];
+  const collector = createTraceContentCollector(value => { records.push(value); });
+  collector.authorize("req", "root", "diagnostic");
+  const toolCallId = "call_example|fc_example";
+  collector.capture(scope, { kind: "tool.output", source: "tool.executor", toolCallId }, () => ({ text: "file contents" }));
+  await collector.close();
+  expect(records).toHaveLength(1);
+  const parsed = parseTraceContent(records[0]!);
+  expect(parsed.toolCallId).toBe(toolCallId);
+  for (const invalid of ["call|", "|fc", "call||fc", "call|fc\n", "call|<script>", "a".repeat(201)]) {
+    expect(() => parseTraceContent(JSON.stringify({ ...parsed, toolCallId: invalid }))).toThrow();
+  }
+  expect(() => parseTraceContent(JSON.stringify({ ...parsed, requestId: toolCallId }))).toThrow();
+});

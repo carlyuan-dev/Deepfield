@@ -1,3 +1,4 @@
+import { configureElectronModelTransport } from "../shared/electron-model-transport.js";
 import { bindCodingRequest } from "./coding/request-binding.js";
 import { pruneStoppedExecutionScratch } from './coding/storage-maintenance.js';
 import { withRuntimeLease } from './execution/runtime-lease.js';
@@ -169,6 +170,7 @@ function startAgentWorker(
 }
 
 void app.whenReady().then(async () => {
+  configureElectronModelTransport();
   const userDataRoot = resolveUserDataRoot({
     defaultRoot: app.getPath("userData"),
     override: process.env.DEEPFIELD_USER_DATA_DIR,

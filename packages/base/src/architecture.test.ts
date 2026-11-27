@@ -32,7 +32,8 @@ function checkBoundary(entries: string[], read: (path: string) => string, root: 
         "agent/message-utils.ts": ["@earendil-works/pi-ai"],
         "model/contracts.ts": ["@earendil-works/pi-ai"],
         "model/request-observation.ts": ["@earendil-works/pi-ai"],
-        "model/runtime.ts": ["@earendil-works/pi-ai", "@earendil-works/pi-ai/compat", "@earendil-works/pi-ai/api/anthropic-messages.lazy", "@earendil-works/pi-ai/api/openai-completions.lazy"],
+        "model/responses-tool-cache.ts": ["@earendil-works/pi-ai"],
+        "model/runtime.ts": ["@earendil-works/pi-ai", "@earendil-works/pi-ai/compat", "@earendil-works/pi-ai/api/anthropic-messages.lazy", "@earendil-works/pi-ai/api/openai-completions.lazy", "@earendil-works/pi-ai/api/openai-responses.lazy"],
       };
       if (Object.entries(piImports).some(([file, names]) => path === resolve(root, file) && names.includes(name))) return;
       const searchImports: Record<string, readonly string[]> = {

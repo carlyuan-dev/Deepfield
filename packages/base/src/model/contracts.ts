@@ -3,7 +3,15 @@ import type { LlmRuntimeSnapshot } from "../config/llm.js";
 import type { ModelRequestObserver, ModelRequestObservationInput } from "./observation.js";
 import type { ModelGatewayError } from "./errors.js";
 
-export interface ObservedStreamOptions<Origin, Phase extends string> extends SimpleStreamOptions { requestObservation?: ModelRequestObservationInput<Origin, Phase> }
+/** Internal cache hint for an immutable text user message before a transient suffix.
+ * Message index, role and exact text must all survive serialization. */
+export interface StableMessagePrefix { messageIndex: number; role: "user"; text: string }
+export interface ObservedStreamOptions<Origin, Phase extends string> extends SimpleStreamOptions {
+  requestObservation?: ModelRequestObservationInput<Origin, Phase>;
+  stableMessagePrefix?: StableMessagePrefix;
+  /** Internal opt-in cache partition, stripped before provider options. Not an authorization identity. */
+  promptCacheScope?: string;
+}
 export type ModelStream<Origin, Phase extends string> = <TApi extends Api>(model: Model<TApi>, context: Context, options?: ObservedStreamOptions<Origin, Phase>) => AssistantMessageEventStream;
 
 export interface ModelDiagnostic { httpStatus: number; reason: "unknown" | "auth" | "rate_limit" | "context" | "invalid_tool_schema"; toolIndex?: number; rootObjectRequired?: true }

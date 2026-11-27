@@ -6,7 +6,11 @@ export { ModelGatewayError, classifyModelGatewayError } from "@deepfield/base/mo
 export type { ModelCompletionOptions, ModelCompletionResult, ModelGatewayErrorCategory } from "@deepfield/base/model";
 export type ModelGateway = BaseModelGateway<ModelToolOrigin, "ordinary" | "synthesis">;
 
+let hostFetch: typeof globalThis.fetch | undefined;
+export function configureModelTransport(fetch: typeof globalThis.fetch): void { hostFetch = fetch; }
+const modelFetch: typeof globalThis.fetch = (input, init) => (hostFetch ?? globalThis.fetch)(input, init);
+
 /** Process-local assembly shared by main, Chat workers and Capability execution. */
 export class PiModelGateway extends BasePiModelGateway<ModelToolOrigin, "ordinary" | "synthesis"> {
-  constructor(factories?: ModelGatewayFactories) { super({ usage: modelUsagePort, snapshotIdentity }, factories); }
+  constructor(factories?: ModelGatewayFactories, fetch: typeof globalThis.fetch = modelFetch) { super({ usage: modelUsagePort, snapshotIdentity, fetch }, factories); }
 }

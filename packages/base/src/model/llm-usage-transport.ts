@@ -5,6 +5,7 @@ import { normalizeUsageMetrics } from "../usage/contracts.js";
 import type { UsageMetrics, UsageAttemptHandle } from "../usage/contracts.js";
 import type { ModelRuntimeOptions } from "./runtime.js";
 import { classifyModelTransportFailure, type ModelGatewayError } from "./errors.js";
+import { createUsageLineReader } from "./sse-usage-line.js";
 import { admitModelRequest } from "./request-admission.js";
 
 const counter = (value: unknown): number | undefined => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -50,14 +51,14 @@ export function createLlmUsageTransport(runtime: ModelRuntimeOptions, snapshot: 
       let raw: Record<string, number> = {};
       function observe(value: unknown) {
         const event = object(value);
-        const usage = object(event.usage ?? object(event.message).usage ?? object(event.choices?.[0]).usage);
+        const usage = object(event.usage ?? object(event.response).usage ?? object(event.message).usage ?? object(event.choices?.[0]).usage);
         const keys = snapshot.protocol === "anthropic_messages"
           ? ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-          : ["prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "cached_tokens"];
+          : ["prompt_tokens", "completion_tokens", "input_tokens", "output_tokens", "total_tokens", "prompt_cache_hit_tokens", "cached_tokens"];
         for (const key of keys) { const count = counter(usage[key]); if (count !== undefined) raw[key] = count; }
-        const cached = counter(object(usage.prompt_tokens_details).cached_tokens);
+        const cached = counter(object(usage.prompt_tokens_details ?? usage.input_tokens_details).cached_tokens);
         if (cached !== undefined) raw.cached_tokens = cached;
-        const written = counter(object(usage.prompt_tokens_details).cache_write_tokens);
+        const written = counter(object(usage.prompt_tokens_details ?? usage.input_tokens_details).cache_write_tokens);
         if (written !== undefined) raw.cache_write_tokens = written;
         try {
           let metrics: UsageMetrics;
@@ -67,20 +68,12 @@ export function createLlmUsageTransport(runtime: ModelRuntimeOptions, snapshot: 
             const inclusive = raw.input_tokens !== undefined && raw.cache_read_input_tokens !== undefined && raw.cache_creation_input_tokens !== undefined
               ? raw.input_tokens + raw.cache_read_input_tokens + raw.cache_creation_input_tokens : undefined;
             metrics = normalizeUsageMetrics({ inputTokens: inclusive ?? null, outputTokens: raw.output_tokens ?? null, cacheReadTokens: raw.cache_read_input_tokens ?? null, cacheWriteTokens: raw.cache_creation_input_tokens ?? null });
-          } else metrics = normalizeUsageMetrics({ inputTokens: raw.prompt_tokens ?? null, outputTokens: raw.completion_tokens ?? null, totalTokens: raw.total_tokens ?? null, cacheReadTokens: raw.cached_tokens ?? raw.prompt_cache_hit_tokens ?? null, cacheWriteTokens: raw.cache_write_tokens ?? null });
+          } else metrics = normalizeUsageMetrics({ inputTokens: raw.prompt_tokens ?? raw.input_tokens ?? null, outputTokens: raw.completion_tokens ?? raw.output_tokens ?? null, totalTokens: raw.total_tokens ?? null, cacheReadTokens: raw.cached_tokens ?? raw.prompt_cache_hit_tokens ?? null, cacheWriteTokens: raw.cache_write_tokens ?? null });
           if (Object.keys(usage).length) attempt.update(metrics);
         } catch { /* Malformed provider counters remain unknown, not guessed. */ }
       }
-      let line = ""; let discard = false;
       const decoder = new TextDecoder();
-      function consume(text: string) {
-        for (const character of text) {
-          if (character === "\n") {
-            if (!discard && line.startsWith("data:")) { try { observe(JSON.parse(line.slice(5).trim())); } catch { /* Not a JSON usage event. */ } }
-            line = ""; discard = false;
-          } else if (!discard) { if (line.length < 65536) line += character; else { line = ""; discard = true; } }
-        }
-      }
+      const consume = createUsageLineReader(observe);
       const reader = response.body.getReader();
       const body = new ReadableStream<Uint8Array>({
         async pull(controller) {

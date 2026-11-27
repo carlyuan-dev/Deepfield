@@ -1,6 +1,6 @@
 # Deepfield Base.Model 设计文档
 
-版本：0.3 · 日期：2026-10-15
+版本：0.5 · 日期：2026-11-26
 
 状态：第 3 批实现及阶段自动验证完成，0.1.2 本批用户体验验收已收口。安全契约、Pi runtime、Usage collector 及 main／Worker／Capability 接线已落地；本地协议、限定旧包服务兼容、生产边界与打包真实链路端测保留原证据范围。本文维护 [Base 抽取设计](base.extraction.设计文档.md) 的 Model 当前契约与验收边界；最终检查状态见 [0.1.2 发布记录](../releases/2026-10-21-v0.1.2.md)。
 
@@ -31,7 +31,7 @@ Model 消费 [Config](base.config.设计文档.md) 已解析的 LLM 运行快照
 
 已提供两个入口，避免只为读取观察类型或安全错误就加载 Pi／Node：
 
-- `@deepfield/base/model`：模型调用接口、完成结果、泛型观察契约、受控诊断及 `ModelGatewayError`。只包含安全类型和错误实现，不加载 Pi、Node、网络客户端或凭据读取代码。
+- `@deepfield/base/model`：模型调用接口、完成结果、泛型观察契约、受控诊断、`ModelGatewayError` 及纯通道路由判断 `usesOfficialOpenAIResponses`。只包含安全类型、纯判断和错误实现，不加载 Pi、Node、网络客户端或凭据读取代码。
 - `@deepfield/base/model/runtime`：`PiModelGateway`、运行端口类型，以及供旧入口兼容转出的 `createLlmUsageTransport`、`observeSerializedRequest`、`classifyModelHttpDiagnostic`、`readModelErrorPrefix`。SSE parser 保持内部实现。
 
 调用接口保持 `createModel`、`getApiKey`、`completeText`、`completeTextResult`、`createStream` 的现有职责和返回语义；原接口中的可选方法继续可选，兼容现有测试替身和宿主端口。runtime 构造增加小范围注入参数，不要求消费者改用新服务注册框架。
@@ -58,9 +58,27 @@ const result = await gateway.completeTextResult(snapshot, system, prompt, signal
 
 依赖限定如下：Model 使用 Config 的 LLM 契约、Usage 的采集端口及 Pi；Base 不导入应用 contracts、Capability SDK、Chat、公司模块或业务仓储。Usage collector 不依赖 Config／Model；配置身份通过中立 metadata 传入。Config 不反向调用 Model，连接诊断继续由应用编排草稿解析和模型调用。
 
-使用两个 Pi lazy API、DeepSeek／Qwen compat 和既有 Provider 构造方式，所有当前调用继续显式设置 `maxRetries: 0`。`pi-agent-core` 和共享执行循环不进入本批。包依赖和架构测试仅按实际模块精确允许 Pi、必要 Node 标准库，不放开整个旧业务包或不透明动态导入。
+使用 Pi 的 Chat Completions、Responses、Anthropic lazy API，以及 DeepSeek／Qwen compat 和既有 Provider 构造方式，所有当前调用继续显式设置 `maxRetries: 0`。`pi-agent-core` 和共享执行循环不进入本批。包依赖和架构测试仅按实际模块精确允许 Pi、必要 Node 标准库，不放开整个旧业务包或不透明动态导入。
 
 Qwen 的 OpenAI 兼容调用使用 Pi 的 `thinkingFormat: qwen`，将现有关闭思考策略明确序列化为 `enable_thinking: false`，避免服务端默认思考消耗有界输出预算。参数依据 [Model Studio 思考模式文档](https://www.alibabacloud.com/help/en/model-studio/deep-thinking)，不改变用户选择的模型与 Token 上限。
+
+### 桌面传输与 OpenAI GPT-6
+
+`ModelRuntimeOptions.fetch` 允许宿主注入传输；单次流式调用的 `options.fetch` 优先，否则使用宿主传输，最后回退到环境 `fetch`。桌面 main 和 utility worker 启动时注入 Electron `net.fetch`，遵循系统代理与 PAC；请求不携带浏览器 Cookie，绕过自定义协议处理器。Base.Model 仍仅依赖标准 Fetch 接口。
+
+官方 OpenAI 地址下、Provider 为 `openai` 的 GPT-6 系列模型自动使用 Pi Responses 适配器。其他模型及自定义兼容网关维持原协议。GPT-6 工具调用的接口依据为 [OpenAI 模型指南](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra)。当前产品未配置推理级别时使用 `low`，并请求加密推理上下文，以支持 `store: false` 的工具往返。
+
+官方 Responses 工具声明显式发送 `strict`：工具未指定时发送 `false`，保留 Schema 中可选参数的语义；工具明确要求严格模式时保留 `true`。Pi 的协议能力开关负责允许发送该字段，参数合法性仍由 Tools 校验。省略 `strict` 可能触发服务端的严格 Schema 归一化，见 [OpenAI Function calling](https://developers.openai.com/api/docs/guides/function-calling)。
+
+官方 GPT-6 Responses 流在调用者 `onPayload` 之后、请求观察之前，按 [OpenAI 工具历史缓存建议](https://developers.openai.com/api/docs/guides/prompt-caching#multi-turn-agent)为每个文本工具结果的最后 `input_text` 添加显式缓存断点，并保留默认 implicit 缓存；字符串结果转换为等价文本块，既有历史与 Context 不改写。调用者明确的缓存选项或断点优先；`cacheRetention: none` 使用无断点的 explicit 模式关闭 implicit 写入。其他 Provider、自定义网关和普通文本完成接口保持原行为。
+
+可信调用方可通过 `ObservedStreamOptions.promptCacheScope` 指定跨会话的缓存分组。该内部字段只接受 1–64 位字母、数字、冒号、下划线或连字符，在传给所有 Provider 前剥离。官方 Responses 且启用缓存时，它成为默认 `prompt_cache_key`，调用方的 payload hook 仍可覆盖或删除该键。分组不改变 Pi 会话、Trace 与 Usage 的身份。
+
+启用该分组时，网关还为首个、与原 `context.systemPrompt` 精确对应的 developer 文本提供共享前缀断点；在 payload hook 前后核对位置、角色与唯一正文，不能确认则跳过。共享前缀、稳定 user 前缀与工具结果断点在同一默认策略内生成，调用方已有缓存策略优先。沿用 Provider 默认有效期，实际收益以返回的缓存用量为准；分组键不是权限边界。机制依据 [OpenAI Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)。
+
+当轮内存上下文保留 Pi 的推理签名；持久化聊天仍只保存允许的文本和工具字段。恢复后缺少推理签名的历史工具调用去掉服务端 item ID，并同步工具结果引用，保留 call ID 与实际结果，避免要求已省略的配对推理项。
+
+Responses 从终止事件的 `response.usage` 读取输入、输出及缓存命中计数；读取器只保留有界 JSON 结构与计数字段，丢弃字符串值，避免完整输出和加密内容挤掉 Usage。原始 SSE 字节、背压及下游解析保持不变。设置页连接诊断保留真实 Chat 工具声明，输出预算为 1024 Token，供推理模型完成简短连接回复。
 
 ## 4. 请求观察契约
 

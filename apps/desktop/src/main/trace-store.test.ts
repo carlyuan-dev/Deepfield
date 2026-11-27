@@ -82,3 +82,48 @@ describe("independent Trace SQLite and export", () => {
     expect(existsSync(missingPath)).toBe(false);
   });
 });
+
+it("persists composite provider tool-call identifiers through collector delivery and database reopen", async () => {
+  const { createTraceCollector } = await import("@deepfield/base/trace/runtime");
+  const { path } = fixture();
+  let store = openTraceStore(path);
+  const collector = createTraceCollector(value => store.record(value));
+  const toolCallId = "call_58WntoHeDgTtHMGWNMmegJeK|fc_05802ebb400df3f3016afe93d3e3a487d08f884c2cbff366d2";
+  for (const type of ["span.start", "span.end"] as const) collector.emit({ ...event("tool-root", "tool-span", type, new Date().toISOString()), kind: "tool", toolCallId, executionId: "exec-1", toolName: "read" });
+  await collector.close();
+  expect(collector.health()).toMatchObject({ dropped: 0, failed: 0, pending: 0 });
+  store.close(); store = openTraceStore(path); cleanups.push(() => store.close());
+  const timeline = store.query("tool-root");
+  expect(timeline.coverage.status).toBe("observed");
+  expect(timeline.spans).toHaveLength(1);
+  expect(timeline.spans[0]).toMatchObject({ status: "succeeded", start: { toolCallId }, end: { toolCallId } });
+});
+
+
+it("keeps Coding read and integration receipt spans across database reopen", async () => {
+  const { createTraceCollector } = await import("@deepfield/base/trace/runtime");
+  const { path } = fixture();
+  let store = openTraceStore(path);
+  const collector = createTraceCollector(value => store.record(value));
+  const receiptIds = Array.from({ length: 4 }, (_, i) => `request-1:call_${i}|fc_${i}`);
+  const expected: { spanId: string; receiptId: string; stage: string }[] = [];
+  receiptIds.forEach((receiptId, i) => {
+    for (const stage of i < 2 ? ["child.read"] : ["child.integrate", "coding.integrate"]) {
+      const spanId = `stage-${expected.length}`;
+      expected.push({ spanId, receiptId, stage });
+      for (const type of ["span.start", "span.end"] as const) collector.emit({
+        ...event("receipt-root", spanId, type, new Date().toISOString()), kind: "stage", stage, receiptId,
+      });
+    }
+  });
+  await collector.close();
+  expect(collector.health()).toMatchObject({ dropped: 0, failed: 0, pending: 0 });
+  store.close(); store = openTraceStore(path); cleanups.push(() => store.close());
+  const timeline = store.query("receipt-root");
+  expect(timeline.spans).toHaveLength(6);
+  for (const { spanId, receiptId, stage } of expected) {
+    expect(timeline.spans.find(span => span.spanId === spanId)).toMatchObject({
+      status: "succeeded", start: { receiptId, stage }, end: { receiptId, stage },
+    });
+  }
+});

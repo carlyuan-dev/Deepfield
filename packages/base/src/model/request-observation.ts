@@ -10,18 +10,23 @@ const sanitize = (text: string): string => text.replace(/[\uD800-\uDBFF](?![\uDC
 const record = (value: unknown): Record<string, any> | undefined => typeof value === "object" && value !== null ? value as Record<string, any> : undefined;
 
 function serializedSlots(payload: unknown): Slot[] {
-  const messages = record(payload)?.messages;
+  const messages = record(payload)?.messages ?? record(payload)?.input;
   if (!Array.isArray(messages)) return [];
   const slots: Slot[] = [];
   messages.forEach((value, messageIndex) => {
     const message = record(value);
     if (!message) return;
+    if (message.type === "function_call_output") {
+      const text = typeof message.output === "string" ? message.output : Array.isArray(message.output)
+        ? message.output.filter((part: any) => part.type === "input_text").map((part: any) => part.text).join("\n") : undefined;
+      if (typeof text === "string") slots.push({ messageIndex, text, toolCallId: message.call_id, user: false });
+    }
     if (typeof message.content === "string") {
       slots.push({ messageIndex, text: message.content, user: message.role === "user", ...(message.role === "tool" ? { toolCallId: message.tool_call_id } : {}) });
     } else if (Array.isArray(message.content)) {
       message.content.forEach((value: unknown, contentBlockIndex: number) => {
         const block = record(value);
-        if (block?.type === "text" && typeof block.text === "string") slots.push({ messageIndex, contentBlockIndex, text: block.text, user: message.role === "user" });
+        if ((block?.type === "text" || block?.type === "input_text") && typeof block.text === "string") slots.push({ messageIndex, contentBlockIndex, text: block.text, user: message.role === "user" });
         if (block?.type === "tool_result") {
           const text = typeof block.content === "string" ? block.content : Array.isArray(block.content) ? block.content.filter((part: any) => part.type === "text").map((part: any) => part.text).join("\n") : undefined;
           if (typeof text === "string") slots.push({ messageIndex, contentBlockIndex, text, toolCallId: block.tool_use_id, user: false });
@@ -50,7 +55,7 @@ function project<Origin, Phase extends string>(payload: unknown, context: Contex
     // override must be explicit unmapped, rather than inventing a precise range.
     const original = message ? inputText(message) : "";
     const expected = message ? sanitize(original) : undefined;
-    const mapped = slot !== undefined && slot.text === expected && (message?.role !== "user" || typeof message.content === "string") && (message?.role !== "toolResult" || slot.toolCallId === range.toolCallId) && range.start >= 0 && range.end >= range.start && range.end <= original.length;
+    const mapped = slot !== undefined && slot.text === expected && (message?.role !== "user" || typeof message.content === "string") && (message?.role !== "toolResult" || (slot.toolCallId === range.toolCallId || Array.isArray(record(payload)?.input) && slot.toolCallId === range.toolCallId.split("|")[0])) && range.start >= 0 && range.end >= range.start && range.end <= original.length;
     const start = sanitize(original.slice(0, range.start)).length;
     const end = sanitize(original.slice(0, range.end)).length;
     const text = mapped ? slot.text.slice(start, end) : "";

@@ -1,6 +1,6 @@
 # Deepfield Base.Trace 设计文档
 
-版本：0.2 · 更新日期：2026-11-05
+版本：0.3 · 更新日期：2026-11-19
 
 Base.Trace 为 Chat、工具执行和 Capability 提供统一的执行关联与诊断记录。当前提供本地采集、跨 Worker 传递、独立存储、只读查询，以及本地 Phoenix 可视化导出。Capability 使用可选的 `trace.v1` 宿主服务。
 
@@ -51,6 +51,8 @@ rootTraceId 标识一次根执行，spanId 标识执行片段，parentSpanId 表
 事件包括 span.start/end/state/link、usage.link、coverage.gap。类别为 request、worker、model、tool、interaction、action、task、stage。
 
 关联字段仅允许稳定 ID、轮次、revision 和阶段。stage 为 1–64 位小写字母开头的标识，可包含数字、点、下划线、连字符，例如 document.parse、records.validate。artifactId 表示调用方产物或快照；旧 evidenceAttemptId 保留读取兼容，新发出端使用 artifactId。正文、URL、文件路径、任意说明或错误堆栈不能塞入元数据标识。
+
+工具调用引用 `toolCallId` 保留 Provider／Pi 的原始关联编号，允许单个 `|` 分隔的复合编号（调用 ID 与服务端 item ID），总长仍为 200 字符以内；元数据与正文采集采用相同规则。Coding 的 `receiptId` 可包含由请求 ID 和该调用引用组成的回执编号，沿用同一有界格式并拒绝换行，保持与持久回执的准确关联。宿主生成的请求、span、执行等 ID 保持原校验。
 
 运行状态包括 waiting/editing/executing/queued/running/paused。终态包括 succeeded/failed/cancelled/timeout/interrupted/unknown/handed_off/skipped/reused/accepted/invalidated。一次 span 只结束一次；accepted 表示接受任务，handed_off 表示本次调用交接，不表示后台任务完成。业务回执为准，Trace 不参与执行授权、重试决策或状态恢复。
 

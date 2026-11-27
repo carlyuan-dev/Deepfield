@@ -38,3 +38,26 @@ describe("Trace safety boundary", () => {
     }
   });
 });
+
+it("allows bounded composite tool references without widening host identifiers or event payloads", () => {
+  const tool = { ...event, kind: "tool", toolCallId: "call_example|fc_example" };
+  expect(parseTraceEvent(tool)).toEqual(tool);
+  for (const toolCallId of ["call|", "|fc", "call||fc", "call|fc\n", "call|<script>", "a".repeat(201)]) {
+    expect(() => parseTraceEvent({ ...tool, toolCallId })).toThrow();
+  }
+  expect(() => parseTraceEvent({ ...tool, requestId: tool.toolCallId })).toThrow();
+  expect(() => parseTraceEvent({ ...tool, prompt: "private" })).toThrow();
+});
+
+
+it("retains composite Coding receipt references without widening other host IDs", () => {
+  const receiptId = "request-1:call_example|fc_example";
+  const stage = { ...event, kind: "stage", stage: "coding.integrate", receiptId };
+  expect(parseTraceEvent(stage)).toEqual(stage);
+  for (const invalid of ["call|", "|fc", "call||fc", "call|fc\n", "call|fc\r", "call|<script>", "a".repeat(201)]) {
+    expect(() => parseTraceEvent({ ...stage, receiptId: invalid })).toThrow();
+  }
+  for (const key of ["requestId", "spanId", "executionId", "artifactId"]) {
+    expect(() => parseTraceEvent({ ...stage, [key]: receiptId })).toThrow();
+  }
+});

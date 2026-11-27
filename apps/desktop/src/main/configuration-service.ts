@@ -30,7 +30,7 @@ export class ConfigurationService {
     try {
       const snapshot = await this.store.resolveLlmDraft(input);
       const signal = AbortSignal.timeout(20_000);
-      await withUsageContext({ sourceId: "settings-diagnosis" }, () => this.gateway.completeText(snapshot, "只回复 OK，不调用工具。", "检查连接。", signal, { maxTokens: 64, tools: chatInteractionToolDeclarations }));
+      await withUsageContext({ sourceId: "settings-diagnosis" }, () => this.gateway.completeText(snapshot, "只回复 OK，不调用工具。", "检查连接。", signal, { maxTokens: 1024, tools: chatInteractionToolDeclarations }));
       return { ok: true, latencyMs: Math.max(0, this.now() - started), summary: "模型连接正常" };
     } catch (error) { return this.diagnosticFailure(error, "llm", started); }
   }

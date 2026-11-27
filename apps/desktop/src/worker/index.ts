@@ -1,3 +1,4 @@
+import { configureElectronModelTransport } from "../shared/electron-model-transport.js";
 import type { WorkerEndpoint } from "./message-loop.js";
 import { configureTraceCollector, createTraceCollector, configureTraceContent, createTraceContentCollector } from "@deepfield/base/trace/runtime";
 import { randomUUID } from "node:crypto";
@@ -36,6 +37,7 @@ function resolveCapabilitySnapshot(argv: string[]): readonly TrustedCapabilityEn
 }
 
 function startWorker(parentPort: ParentPortLike): void {
+  configureElectronModelTransport();
   const acknowledgments = new Map<string, (accepted: boolean) => void>();
   const content = createTraceContentCollector(serialized => new Promise<boolean>(resolve => {
     const deliveryId = randomUUID();

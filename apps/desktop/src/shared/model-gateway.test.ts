@@ -151,7 +151,7 @@ describe("PiModelGateway", () => {
     const service = new ConfigurationService({ resolveLlmDraft: async () => input } as never, new PiModelGateway());
     await expect(service.diagnoseLlm({} as never)).resolves.toMatchObject({ ok: true });
     expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ max_tokens: 64, thinking: { type: "disabled" } });
+    expect(requests[0]).toMatchObject({ max_tokens: 1024, thinking: { type: "disabled" } });
     expect((requests[0]!.tools as any[]).map(t => t.function.name)).toEqual(["request_user_input", "interaction_draft", "propose_actions"]);
     const proposalSchema = (requests[0]!.tools as any[])[2].function.parameters;
     expect(proposalSchema.type).toBe("object");

@@ -1,8 +1,11 @@
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
+import { TRACE_TOOL_CALL_ID_PATTERN, isTraceToolCallId } from "./identifiers.js";
 export * from "./content.js";
 
 const Id = Type.String({ minLength: 1, maxLength: 200, pattern: "^[A-Za-z0-9][A-Za-z0-9_.:@+~-]*$" });
+// Coding receipts retain the originating provider call reference for joins.
+const CallReference = Type.String({ minLength: 1, maxLength: 200, pattern: TRACE_TOOL_CALL_ID_PATTERN });
 export const TraceContextSchema = Type.Object({ rootTraceId: Id, spanId: Id }, { additionalProperties: false });
 export type TraceContext = Static<typeof TraceContextSchema>;
 const common = {
@@ -14,11 +17,11 @@ const common = {
 };
 const kinds = Type.Union([Type.Literal("request"), Type.Literal("worker"), Type.Literal("model"), Type.Literal("tool"), Type.Literal("interaction"), Type.Literal("action"), Type.Literal("task"), Type.Literal("stage")]);
 const references = {
-  conversationId: Type.Optional(Id), modelRequestId: Type.Optional(Id), executionId: Type.Optional(Id), toolCallId: Type.Optional(Id), toolName: Type.Optional(Id),
+  conversationId: Type.Optional(Id), modelRequestId: Type.Optional(Id), executionId: Type.Optional(Id), toolCallId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: TRACE_TOOL_CALL_ID_PATTERN })), toolName: Type.Optional(Id),
   turn: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000 })),
   phase: Type.Optional(Type.Union([Type.Literal("ordinary"), Type.Literal("synthesis"), Type.Literal("completion")])),
   capabilityId: Type.Optional(Id), actionId: Type.Optional(Id), invocationId: Type.Optional(Id), interactionId: Type.Optional(Id),
-  receiptId: Type.Optional(Id), taskId: Type.Optional(Id), runId: Type.Optional(Id), artifactId: Type.Optional(Id),
+  receiptId: Type.Optional(CallReference), taskId: Type.Optional(Id), runId: Type.Optional(Id), artifactId: Type.Optional(Id),
   /** @deprecated Legacy research events; new producers use artifactId. */
   evidenceAttemptId: Type.Optional(Id),
   revision: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -62,6 +65,8 @@ export interface TracePort {
 }
 export function parseTraceEvent(value: unknown): TraceEvent {
   if (!Value.Check(TraceEventSchema, value) || !Number.isFinite(Date.parse(value.time)) || new Date(value.time).toISOString() !== value.time) throw new Error("invalid_trace_event");
+  if ("toolCallId" in value && value.toolCallId !== undefined && !isTraceToolCallId(value.toolCallId)) throw new Error("invalid_trace_event");
+  if ("receiptId" in value && value.receiptId !== undefined && !isTraceToolCallId(value.receiptId)) throw new Error("invalid_trace_event");
   const serialized = JSON.stringify(value);
   if (serialized.length > 8192) throw new Error("trace_event_too_large");
   return JSON.parse(serialized) as TraceEvent;

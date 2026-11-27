@@ -1,4 +1,5 @@
 import type { TraceScope } from "./index.js";
+import { isTraceToolCallId } from "./identifiers.js";
 
 export type TraceContentMode = "benchmark" | "diagnostic";
 export type TraceContentJson = null | boolean | number | string | TraceContentJson[] | { [key: string]: TraceContentJson };
@@ -30,7 +31,8 @@ export function parseTraceContent(serialized: string): TraceContentRecord {
   const r = JSON.parse(serialized) as TraceContentRecord;
   if (!r || Array.isArray(r) || typeof r !== "object" || Object.keys(r).some(key => !fields.has(key)) || r.version !== 1 ||
       ![r.contentId, r.rootTraceId, r.spanId, r.requestId].every(id) ||
-      [r.modelRequestId, r.usageAttemptId, r.executionId, r.toolCallId].some(value => value !== undefined && !id(value)) ||
+      [r.modelRequestId, r.usageAttemptId, r.executionId].some(value => value !== undefined && !id(value)) ||
+      (r.toolCallId !== undefined && !isTraceToolCallId(r.toolCallId)) ||
       !["benchmark", "diagnostic"].includes(r.captureMode) ||
       !["complete", "truncated", "unavailable"].includes(r.completeness) || typeof r.redacted !== "boolean" ||
       !["none", "size_limit", "unsupported_body", "serialization_failed", "input_too_large", "execution_failed", "cancelled"].includes(r.reasonCode) ||
