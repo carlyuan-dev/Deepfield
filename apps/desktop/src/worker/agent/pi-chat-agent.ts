@@ -1,3 +1,4 @@
+import { codingBudgetGuidance } from "./coding-budget.js";
 import { withChildSearchBudget } from '../chat/child-search-budget.js';
 import { convertToLlm, type AgentMessage, type AgentTool } from "@earendil-works/pi-agent-core";
 import { createExecutionHandoff, type ExecutionHandoff } from "./execution-handoff.js";
@@ -58,7 +59,7 @@ export function createPiChatAgent(
       const observedRuntime: PiRuntime = turn?.onHandle ? { ...runtime, createAgent(options) { const handle = runtime.createAgent(options); releaseHandle = turn.onHandle!(handle); return handle; } } : runtime;
       if (toolActor === "main_agent" && /^\/compact(?:\s|$)/u.test(request.prompt.trim())) {
         const model = gateway.createModel(request.llm);
-        const prepared = createPiChatContextPreparer(actor === "child_agent" ? "capability" : actor, request, emit)(model);
+        const prepared = createPiChatContextPreparer(actor, request, emit)(model);
         const user = { role: "user" as const, content: request.prompt, timestamp: Date.now() };
         emit({ requestId: request.requestId, type: "started" });
         prepared.onMessageEnd?.(user);
@@ -71,6 +72,7 @@ export function createPiChatAgent(
         emit({ requestId: request.requestId, type: "completed", text });
         return timeline;
       }
+      const editableCoding = actor === "child_agent" ? turn?.codingEditable === true : actor === "main_agent" && request.context.coding?.editable === true;
       const handoff = createExecutionHandoff();
       const codingToolSessions: PiToolSessionProvider | undefined = toolSessions && actor === "main_agent" && request.context.coding
         ? { ...toolSessions, createAgentTools: context => toolSessions.createAgentTools({ ...context, ...(context.actor === "main_agent" ? { coding: { chatRequestId: request.requestId, editable: request.context.coding?.editable === true } } : {}) }) }
@@ -78,7 +80,7 @@ export function createPiChatAgent(
       const turnToolSessions = codingToolSessions && turn?.maxSearchCalls !== undefined ? withChildSearchBudget(codingToolSessions, turn.maxSearchCalls) : codingToolSessions;
       const executor = createPiAgentExecutor(
         { runtime: observedRuntime, getApiKey: (snapshot, providerId) => gateway.getApiKey(snapshot, providerId), createSearchProvider: searchProviderFactory },
-        { coding: actor === "main_agent" && request.context.coding?.editable === true, ...(turn?.hasPendingMessages ? { hasPendingMessages: turn.hasPendingMessages } : {}), tools: [...(actor === 'child_agent' ? [] : tools), ...(turn?.tools ?? []), ...(actor === 'child_agent' ? [] : capabilityTools?.(request, handoff) ?? [])], handoff, ...(skills === undefined ? {} : { skills }), runtimeContext,
+        { coding: editableCoding, ...(turn?.hasPendingMessages ? { hasPendingMessages: turn.hasPendingMessages } : {}), ...(actor === "main_agent" && turn?.hasRequestCollaborationTasks ? { hasRequestCollaborationTasks: turn.hasRequestCollaborationTasks } : {}), tools: [...(actor === 'child_agent' ? [] : tools), ...(turn?.tools ?? []), ...(actor === 'child_agent' ? [] : capabilityTools?.(request, handoff) ?? [])], handoff, ...(skills === undefined ? {} : { skills }), runtimeContext,
           ...(turnToolSessions === undefined ? {} : { toolSessions: turnToolSessions }), toolActor: actor,
           ...(diagnosticSink === undefined ? {} : { diagnosticSink }) },
       );
@@ -98,11 +100,16 @@ export function createPiChatAgent(
         llm: request.llm,
         toolAccess: request.toolAccess,
       };
-      const originalPrepare = createPiChatContextPreparer(actor === "child_agent" ? "capability" : actor, request, emit);
+      const originalPrepare = createPiChatContextPreparer(actor, request, emit);
       const prepareContext: typeof originalPrepare = model => {
         const prepared = originalPrepare(model);
         if (turn?.messages) prepared.messages = turn.messages as typeof prepared.messages;
         if (turn?.contextMessages) prepared.messages = [...prepared.messages, ...turn.contextMessages] as typeof prepared.messages;
+        const budgetGuidance = codingBudgetGuidance(request, editableCoding);
+        if (budgetGuidance) {
+          prepared.messages = [...prepared.messages, { role: "user", content: budgetGuidance, timestamp: Date.now() }];
+          prepared.budgetGuidanceInContext = true;
+        }
         timeline = [...prepared.messages];
         const onMessageEnd = prepared.onMessageEnd;
         const recording = { ...prepared, onMessageEnd: async (message: AgentMessage) => {

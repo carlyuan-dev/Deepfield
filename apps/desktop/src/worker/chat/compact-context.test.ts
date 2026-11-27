@@ -6,6 +6,11 @@ import { assistant, request, stubModel, makeRecordingInstalledPiRuntime } from "
 import { createMemoryDependencyTransform, messageMemoryDependencies, tagMemoryDependencies } from "./memory-dependencies.js";
 import type { HostClient } from "../host-client.js";
 import { createPiChatAgent } from "../agent/pi-chat-agent.js";
+import { FakeAuditSink } from "@deepfield/base/tools/runtime";
+import { createToolRuntime } from "../tools/tool-runtime.js";
+import { openTestDb } from "../../../../../packages/application/src/testing/application-test-helpers.js";
+import { makeConversation } from "../../../../../packages/application/src/chat/chat-service-helpers.js";
+import { Type } from "typebox";
 import { compactTokens, createCompactContextTransform } from "./compact-context.js";
 
 function setup(fail = false) {
@@ -137,4 +142,56 @@ describe("conversation compaction", () => {
     expect(raw.flatMap(message => messageMemoryDependencies(message)).length).toBeGreaterThan(0);
   });
 
+});
+
+
+it('persists the actual native Coding Compact boundary without counting its initial host budget as a generated message', async () => {
+  const db = openTestDb();
+  try {
+    const s = setup();
+    const conversation = makeConversation(db);
+    s.input.context.conversationId = conversation.id;
+    s.input.llm = { ...s.input.llm, provider: 'openai', modelId: 'gpt-6.1-sol', baseUrl: 'https://api.openai.com/v1', contextWindow: 128000 };
+    s.input.context.coding = { workspaceId: 'w', generation: 'g', name: 'project', editable: true };
+    s.input.prompt = 'Verify Alpha once, then report the result without repeating the operation.';
+    s.input.context.messages = Array.from({ length: 10 }, (_, index) => ({ role: 'user' as const, content: `Finished background ${index}: ` + 'old context '.repeat(400), timestamp: index }));
+    let operations = 0;
+    const recorded = makeRecordingInstalledPiRuntime([
+      assistant('', { content: [{ type: 'toolCall', id: 'apply-once', name: 'apply_once', arguments: {} }], stopReason: 'toolUse' }),
+      assistant('', { content: [{ type: 'toolCall', id: 'submit', name: 'finish_coding', arguments: { summary: 'Verified Alpha once.' } }], stopReason: 'toolUse' }),
+    ]);
+    const createSession = recorded.runtime.createSession;
+    recorded.runtime.createSession = (...args) => {
+      const session = createSession(...args);
+      if (!session) throw new Error('Missing fixture session');
+      return { ...session, model: { ...session.model, maxTokens: 1024 } };
+    };
+    const sessions = createToolRuntime({ audit: new FakeAuditSink(), codingHost: { request: async () => { throw new Error('unexpected coding operation'); } } });
+    const agent = createPiChatAgent(recorded.runtime, [{ name: 'apply_once', label: 'apply_once', description: 'Verify Alpha', parameters: Type.Object({}), execute: async () => {
+      if (++operations !== 1) throw new Error('replayed side effect');
+      s.input.llm.contextWindow = 32768;
+      return { content: [{ type: 'text' as const, text: 'Alpha verified; do not repeat.' }], details: {} };
+    } }], undefined, {}, sessions, s.gateway);
+    const acceptedBoundaries: number[] = [];
+    await agent.run(s.input, event => {
+      s.events.push(event);
+      if (event.type === 'transcript_checkpoint') db.repos.chatSessions.checkpoint(conversation.id, s.input.requestId, 'disabled', event.messages);
+      if (event.type === 'context_compacted') {
+        const persisted = db.repos.chatSessions.list(conversation.id)[0]!;
+        expect(event.compaction.sourceMessageCount).toBe(persisted.messages.length);
+        acceptedBoundaries.push(event.compaction.sourceMessageCount);
+        db.repos.chatSessions.compact(conversation.id, s.input.requestId, 'disabled', event.compaction);
+      }
+    }, new AbortController().signal);
+    expect(operations).toBe(1);
+    expect(acceptedBoundaries).toEqual([3]);
+    expect(recorded.requests).toHaveLength(2);
+    const initial = recorded.requests[0]!.messages;
+    const taskIndex = initial.findIndex(message => message.role === 'user' && JSON.stringify(message.content).includes(s.input.prompt));
+    expect(JSON.stringify(initial[taskIndex - 1]!.content)).toContain('宿主预算规则');
+    expect(JSON.stringify(recorded.requests[1]!.messages)).toContain(s.input.prompt);
+    expect(JSON.stringify(recorded.requests[1]!.messages)).toContain('apply-once');
+    expect(db.repos.chatSessions.list(conversation.id)[0]!.compaction?.sourceMessageCount).toBe(3);
+    expect(s.events.at(-1)).toMatchObject({ type: 'completed', text: 'Verified Alpha once.' });
+  } finally { db.cleanup(); }
 });

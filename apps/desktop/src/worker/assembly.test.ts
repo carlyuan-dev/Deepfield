@@ -191,6 +191,8 @@ describe("utility worker assembly (focused revision)", () => {
       "write",
       "bash",
       "finish_coding",
+      "read_command_output",
+      "discover_coding_tools",
     ]);
     loop.dispose();
   });

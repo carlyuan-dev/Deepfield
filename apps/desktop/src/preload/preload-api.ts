@@ -1,4 +1,4 @@
-import { CODING_CHANNELS, CodingEnvironmentSchema, CodingResultSchema, CodingWorkspaceSchema } from "@deepfield/contracts";
+import { CODING_CHANNELS, CodingChangePageSchema, CodingEnvironmentSchema, CodingResultSchema, CodingWorkspaceSchema } from "@deepfield/contracts";
 import { MEMORY_CHANNELS } from "@deepfield/contracts";
 import { Type, type TSchema } from "typebox";
 import { Value } from "typebox/value";
@@ -103,6 +103,7 @@ export function createPreloadApi(ipc: IpcBridge): DesktopApi {
   };
   return {
     coding: {
+      changePage: (id, taskId, revision, path, side, offset) => invokeResult(CODING_CHANNELS.changePage, CodingChangePageSchema, id, taskId, revision, path, side, offset),
       environment: () => invokeResult(CODING_CHANNELS.environment, CodingEnvironmentSchema),
       repairEnvironment: () => invokeResult(CODING_CHANNELS.repairEnvironment, CodingEnvironmentSchema),
       prepareApply: (id,taskId,revision) => invokeResult(CODING_CHANNELS.prepareApply,Type.Null(),id,taskId,revision),

@@ -1,4 +1,7 @@
+import { usesOfficialOpenAIResponses } from "@deepfield/base/model";
+import { codingCollaborationContext, projectCodingTools } from './coding-input-projection.js';
 import { createHash, randomUUID } from "node:crypto";
+import { codingBudgetGuidance } from "./coding-budget.js";
 import { traceModelStream } from "@deepfield/base/model/trace";
 import { currentTrace, startTraceSpan, withTrace, captureTraceContent } from "@deepfield/base/trace/runtime";
 import { createPiAgentRun, type PiRunResult } from "@deepfield/base/agent/runtime";
@@ -13,7 +16,7 @@ import type { ObservedStreamOptions as BaseObservedStreamOptions } from "@deepfi
 type ObservedStreamOptions = BaseObservedStreamOptions<ModelToolOrigin, "ordinary" | "synthesis">;
 import type { ToolExecutionBatchScope } from "@deepfield/contracts/tools";
 import { buildRuntimeSystemContext } from "./runtime-system-context.js";
-import { successfulToolOutput } from "./pi-trusted-tool-output.js";
+import { successfulToolOutput, trustedToolTraceStatus } from "./pi-trusted-tool-output.js";
 import { safeToolActivity, type SafeToolActivity } from "../tools/tool-activity.js";
 import { toolResultProjection } from "../tools/tool-source-projection.js";
 import { createAgentRunControl, WEB_CHAT_POLICY } from "./agent-run-control.js";
@@ -89,6 +92,8 @@ export interface PiAgentExecutor {
   ): Promise<void>;
 }
 
+const COLLABORATION_MANAGEMENT_TOOLS = new Set(['send_agent_message', 'followup_agent', 'wait_agents', 'read_agent_result', 'cancel_agent', 'integrate_agent_changes']);
+
 export function createPiAgentExecutor(
   dependencies: PiAgentExecutorDependencies,
   options: PiAgentExecutorOptions = {},
@@ -104,6 +109,7 @@ export function createPiAgentExecutor(
     diagnosticSink,
     handoff,
     hasPendingMessages,
+    hasRequestCollaborationTasks,
     observeModelRequest,
   } = options;
   return {
@@ -267,9 +273,15 @@ export function createPiAgentExecutor(
           const span = startTraceSpan("tool", request.requestId, { toolCallId: args[0], toolName: tool.name, turn: diagnosticAgentTurns });
           return withTrace(span.context, async () => {
             captureTraceContent({ kind: "tool.input", source: "tool.executor", toolCallId: args[0] }, () => args[1]);
-            // Direct AgentTool results have no common trusted business outcome
-            // contract. A returned promise alone does not prove action success.
-            try { const result = await tool.execute(...args); captureTraceContent({ kind: "tool.output", source: "tool.executor", toolCallId: args[0] }, () => result); span.end("unknown"); return result; }
+            // Registry tools carry a validated success through the adapter's
+            // private channel. Integration additionally needs a committed receipt;
+            // arbitrary direct-tool output cannot claim a known success.
+            try {
+              const result = await tool.execute(...args);
+              captureTraceContent({ kind: "tool.output", source: "tool.executor", toolCallId: args[0] }, () => result);
+              span.end(trustedToolTraceStatus(tool.name, result));
+              return result;
+            }
             catch (error) { captureTraceContent({ kind: "tool.output", source: "tool.executor", toolCallId: args[0] }, () => undefined, { incomplete: args[2]?.aborted ? "cancelled" : "execution_failed" }); span.end(args[2]?.aborted ? "cancelled" : "failed", "execution_failed"); throw error; }
           });
         } }));
@@ -333,8 +345,12 @@ export function createPiAgentExecutor(
         let acceptedCodingCompletion: { toolCallId: string; text: string } | undefined;
         const getAcceptedCodingCompletion = () => !signal.aborted && !handoff?.isRequested() && !hasPendingMessages?.()
           ? acceptedCodingCompletion : undefined;
-        const requestTools = rawRequestTools.map((tool) => {
-          if (coding && toolActor === "main_agent" && tool.name === "finish_coding") return {
+        // Optional groups become visible only after an audited trusted receipt.
+        // Native Responses discovers its authorized output reader with file tools.
+        const discoveredCodingGroups = new Set<string>();
+        const hasCodingDiscovery = coding && rawRequestTools.some(tool => tool.name === "discover_coding_tools");
+        const requestTools = (coding ? projectCodingTools(rawRequestTools) : rawRequestTools).map((tool) => {
+          if (coding && (toolActor === "main_agent" || toolActor === "child_agent") && tool.name === "finish_coding") return {
             ...tool,
             async execute(toolCallId, params, executeSignal, onUpdate) {
               acceptedCodingCompletion = undefined;
@@ -343,6 +359,17 @@ export function createPiAgentExecutor(
               if (!signal.aborted && !executeSignal?.aborted && !handoff?.isRequested() && !hasPendingMessages?.() &&
                   typeof output?.summary === "string" && output.summary.trim() && output.summary.length <= 16000) {
                 acceptedCodingCompletion = { toolCallId, text: output.summary };
+              }
+              return result;
+            },
+          } satisfies AgentTool<any>;
+          if (hasCodingDiscovery && tool.name === "discover_coding_tools") return {
+            ...tool,
+            async execute(toolCallId, params, executeSignal, onUpdate) {
+              const result = await tool.execute(toolCallId, params, executeSignal, onUpdate);
+              const output = successfulToolOutput(result) as { group?: unknown } | undefined;
+              if (!signal.aborted && !executeSignal?.aborted && !handoff?.isRequested()) {
+                if (tool.name === "discover_coding_tools" && (output?.group === "files" || output?.group === "collaboration" || output?.group === "all")) discoveredCodingGroups.add(output.group);
               }
               return result;
             },
@@ -414,14 +441,40 @@ export function createPiAgentExecutor(
             },
           } satisfies AgentTool<any>;
         });
+        const selectEffectiveTools = (): AgentTool<any>[] => {
+          if (forceGenericFinal || finalizationReason !== undefined || (online && control.phase() === "synthesizing")) return [];
+          const available = filterRuntimeTools(requestTools, online ? control.availableNetworkTools() : []);
+          const hasTasks = hasRequestCollaborationTasks?.() === true;
+          return available.filter(tool => {
+            if (coding && toolActor === "main_agent" && hasRequestCollaborationTasks && !hasTasks && COLLABORATION_MANAGEMENT_TOOLS.has(tool.name)) return false;
+            if (!hasCodingDiscovery || discoveredCodingGroups.has("all")) return true;
+            if (tool.name === "read_command_output") return !request.llm || !usesOfficialOpenAIResponses(request.llm) || discoveredCodingGroups.has("files");
+            if (tool.name === "read" || tool.name === "edit" || tool.name === "write" || tool.name === "list_files" || tool.name === "search_files") return discoveredCodingGroups.has("files");
+            if (toolActor === "main_agent" && hasRequestCollaborationTasks && (tool.name === "spawn_agent" || tool.name === "list_agents")) return hasTasks || discoveredCodingGroups.has("collaboration");
+            return true;
+          });
+        };
+        // One snapshot per model turn. Pi resolves every call in its batch from
+        // currentContext.tools; spawning cannot unlock a later call in that batch.
+        let effectiveTools: AgentTool<any>[];
         let codingCompletedTurns = 0;
+        let stableMessagePrefix: ObservedStreamOptions["stableMessagePrefix"] | null;
+        const stableUserText = (message: Message | undefined): string | undefined => {
+          if (message?.role !== "user") return undefined;
+          if (typeof message.content === "string") return message.content;
+          const block = message.content.length === 1 ? message.content[0] : undefined;
+          return block?.type === "text" ? block.text : undefined;
+        };
         let codingCompletionChecked = false;
-        let codingSuccessfulExecution = false;
         let latestBatchSummary: RuntimeBatchSummary | undefined;
+        const stableCodingBudget = codingBudgetGuidance(request, coding);
+        const promptCacheScope = coding && request.llm?.id && usesOfficialOpenAIResponses(request.llm)
+          ? `df-coding:${createHash("sha256").update(request.llm.id).digest("hex").slice(0, 54)}` : undefined;
         const baseSystemPrompt = [
-          request.systemPrompt,
+          coding ? preparedContext.codingSystemPrompt ?? request.systemPrompt : request.systemPrompt,
           buildRuntimeSystemContext(runtimeContext),
           ...preparedContext.basePromptParts,
+          ...(stableCodingBudget && !preparedContext.budgetGuidanceInContext ? [stableCodingBudget] : []),
         ].join("\n");
         const composeSystemPrompt = (): string => {
           const runtimeBudget = online
@@ -432,13 +485,15 @@ export function createPiAgentExecutor(
             : "";
           return [
             baseSystemPrompt,
+            ...(coding && toolActor === 'main_agent' && hasRequestCollaborationTasks && requestTools.some(tool => tool.name === 'spawn_agent')
+              ? [codingCollaborationContext(discoveredCodingGroups.has('collaboration') || discoveredCodingGroups.has('all'), hasRequestCollaborationTasks())] : []),
             runtimeBudget,
             ...(forceGenericFinal ? [SYNTHESIS_SYSTEM_PROMPT] : []),
           ].filter((part) => part.length > 0).join("\n");
         };
         const codingBudgetNotice = (): string => {
           const remaining = Math.max(0, request.toolAccess.maxAgentTurns - 1 - codingCompletedTurns);
-          return `[宿主预算提示，非新增用户请求，不授予新权限] 代码任务预算：剩余 ${remaining} 个决策轮，可用于执行工具或完成提交；完成提交也占一轮，必须在这些轮次内结束任务。完成时可单独调用 finish_coding 提交实际修改与验证结果，或直接输出最终回答。随后保留的一轮仅说明预算耗尽，不交付修改候选。${remaining <= 8 ? "剩余轮次较少：有验证缺口时优先处理影响目标的检查与失败；现有证据已覆盖目标和受影响边界时，现在提交结果。避免重复已有效的检查或扩大任务范围，不能跳过必要验证。" : "请为修改后的测试、纠错和完成提交保留轮次。"}`;
+          return `[宿主预算提示，非新增用户请求，不授予新权限] 代码任务预算：剩余 ${remaining} 个决策轮，可用于执行工具或完成提交。须单独调用 finish_coding 提交实际修改、检查结果与限制（受阻也须说明）；普通文字不提交。随后保留的一轮仅说明预算耗尽，不交付修改候选。${remaining <= 8 ? "有验证缺口时优先处理影响目标的检查与失败；目标已有充分证据时立即提交。" : "为修改后检查与提交留出轮次。"}`;
         };
         let finalText: string | undefined;
         let startedEmitted = false;
@@ -564,34 +619,36 @@ export function createPiAgentExecutor(
         if (capabilityFinalization && online && control.phase() === "synthesizing") {
           enterFinalization("budget_exhausted");
         }
+        effectiveTools = selectEffectiveTools();
         const initialSystemPrompt = finalizationReason === undefined ? composeSystemPrompt() : synthesisSystemPrompt;
         maxModelInputCharsEstimate = Math.max(
           maxModelInputCharsEstimate,
           modelInputCharsEstimate(initialSystemPrompt, initialMessages, prompt),
         );
         agent = createPiAgentRun({
-          ...(preparedContext.transformContext ? { transformContext: (messages: AgentMessage[], signal?: AbortSignal) => preparedContext.transformContext!(messages, signal, { systemPrompt: composeSystemPrompt(), tools: requestTools }) } : {}),
+          ...(preparedContext.transformContext ? { transformContext: (messages: AgentMessage[], signal?: AbortSignal) => preparedContext.transformContext!(messages, signal, { systemPrompt: finalizationReason === undefined ? composeSystemPrompt() : synthesisSystemPrompt, tools: effectiveTools }) } : {}),
           initialState: {
             systemPrompt: initialSystemPrompt,
             model: session.model,
             messages: initialMessages,
-            tools: forceGenericFinal
-              ? []
-              : online
-              ? control.phase() === "synthesizing"
-                ? []
-                : filterRuntimeTools(requestTools, control.availableNetworkTools())
-              : filterRuntimeTools(requestTools, []),
-            thinkingLevel: "off",
+            tools: effectiveTools,
+            thinkingLevel: coding && session.model.reasoning ? "low" : "off",
           },
           streamFn: (model, context, options) => {
             if (finalizationReason === undefined && !forceGenericFinal) {
-              // Dynamic reminders belong at the request tail: changing the system
-              // prefix every turn defeats provider prompt caching. They are transient.
-              const ordinaryContext = coding ? { ...context, messages: [...context.messages, {
+              // Other providers retain their existing transient budget guidance.
+              // Native Responses keeps its initial budget rules in the stable prefix.
+              if (coding && stableMessagePrefix === undefined) {
+                const messageIndex = context.messages.findLastIndex(message => message.role === "user");
+                const text = stableUserText(context.messages[messageIndex]);
+                stableMessagePrefix = text ? { messageIndex, role: "user", text } : null;
+              }
+              if (stableMessagePrefix && stableUserText(context.messages[stableMessagePrefix.messageIndex]) !== stableMessagePrefix.text) stableMessagePrefix = null;
+              const showCodingBudget = coding && stableCodingBudget === undefined;
+              const ordinaryContext = showCodingBudget ? { ...context, messages: [...context.messages, {
                 role: "user" as const, content: codingBudgetNotice(), timestamp: Date.now(),
               }] } : context;
-              return tracedStream("ordinary")(model, ordinaryContext, observationOptions(ordinaryContext, "ordinary", options));
+              return tracedStream("ordinary")(model, ordinaryContext, observationOptions(ordinaryContext, "ordinary", { ...options, ...(stableMessagePrefix ? { stableMessagePrefix } : {}), ...(promptCacheScope ? { promptCacheScope } : {}) }));
             }
             if (!capabilityFinalization) {
               const finalContext = {
@@ -669,7 +726,7 @@ export function createPiAgentExecutor(
               }
               return { block: true, reason: "finish_coding must be the only tool call in its batch" };
             }
-            if (toolCall.name === "finish_coding" && (!coding || toolActor !== "main_agent" || signal.aborted || hasPendingMessages?.())) {
+            if (toolCall.name === "finish_coding" && (!coding || (toolActor !== "main_agent" && toolActor !== "child_agent") || signal.aborted || hasPendingMessages?.())) {
               if (toolSessions && !syntheticRecorded.has(toolCall.id)) {
                 syntheticRecorded.add(toolCall.id);
                 await toolSessions.recordSynthetic({ executionId: randomUUID(), traceId: request.requestId,
@@ -760,12 +817,12 @@ export function createPiAgentExecutor(
           prepareNextTurnWithContext: ({ message, toolResults, context, newMessages }) => {
             codingCompletedTurns += 1;
             if (handoff?.isRequested()) return undefined;
-            // This permits a natural stop after real execution; it does not
-            // establish that the user's task or validation is complete.
-            codingSuccessfulExecution ||= toolResults.some(result => !result.isError &&
-              ["edit", "write", "bash"].includes(result.toolName) &&
-              (result.details as { codingExecutionSucceeded?: boolean } | undefined)?.codingExecutionSucceeded === true);
+            if (coding && toolResults.some(result => result.isError && toolResultFailureCode(result) === "budget_exceeded")) {
+              forceGenericFinal = true;
+              diagnosticPhase = "synthesizing";
+            }
             if (capabilityFinalization && finalizationReason !== undefined) {
+              effectiveTools = selectEffectiveTools();
               return { context: { ...context, systemPrompt: synthesisSystemPrompt, messages: finalizationMessages(), tools: [] } };
             }
             for (const result of toolResults) {
@@ -885,6 +942,7 @@ export function createPiAgentExecutor(
               forceGenericFinal = true;
               diagnosticPhase = "synthesizing";
             }
+            effectiveTools = selectEffectiveTools();
             if (finalizationReason === undefined) {
               const nextSystemPrompt = composeSystemPrompt();
               maxModelInputCharsEstimate = Math.max(
@@ -895,11 +953,7 @@ export function createPiAgentExecutor(
                 context: {
                   ...context,
                   systemPrompt: nextSystemPrompt,
-                  tools: forceGenericFinal
-                    ? []
-                    : online
-                      ? filterRuntimeTools(requestTools, control.availableNetworkTools())
-                      : filterRuntimeTools(requestTools, []),
+                  tools: effectiveTools,
                 },
               };
             }
@@ -931,13 +985,13 @@ export function createPiAgentExecutor(
             }
             if (!capabilityFinalization) {
               if (!hasToolCalls(message)) {
-                if (coding && !codingSuccessfulExecution && !codingCompletionChecked && !signal.aborted && !forceGenericFinal &&
+                if (coding && !codingCompletionChecked && !signal.aborted && !forceGenericFinal &&
                     codingCompletedTurns < request.toolAccess.maxAgentTurns - 1) {
                   codingCompletionChecked = true;
-                  codingCompletionCheck = { reason: "no_successful_execution", turn: codingCompletedTurns,
+                  codingCompletionCheck = { reason: "missing_explicit_submission", turn: codingCompletedTurns,
                     remainingToolDecisionTurns: Math.max(0, request.toolAccess.maxAgentTurns - 1 - codingCompletedTurns) };
                   agent.followUp({ role: "user", timestamp: Date.now(), content:
-                    "[宿主完成性自检，非新增用户请求，不授予新权限；仅本次检查一次] 请核对原任务与已有实际工具结果，不默认重跑检查：如果尚有已授权的修改或必要验证未完成，继续调用必要工具，不要只描述准备继续；如果现有证据已覆盖目标和受影响边界、没有阻塞目标的未决问题，请直接总结实际修改和验证结果；如果无需修改或因客观障碍无法继续，请明确原因。不要为了通过检查制造改动、重复成功写操作或声称未执行的测试通过。" });
+                    "[宿主提交协议提示，非新增用户请求，不授予新权限；仅提醒一次] 当前文字没有提交 Coding 结果。若已完成，请单独调用 finish_coding，概括实际修改、已有验证结果和限制，不重新执行已完成的工作。若尚有已授权工作未完成，继续调用必要工具，最后用 finish_coding 提交。无需修改或因客观障碍无法继续时，也用 finish_coding 说明原因。不要为了提交制造改动或声称未执行的测试通过。" });
                   return false;
                 }
                 return true;
@@ -951,6 +1005,7 @@ export function createPiAgentExecutor(
           },
         }, {
           maxAgentTurns: request.toolAccess.maxAgentTurns,
+          ...(hasCodingDiscovery || (coding && toolActor === "main_agent" && hasRequestCollaborationTasks) ? { registeredTools: requestTools } : {}),
           ...(coding ? { getAcceptedToolCompletion: getAcceptedCodingCompletion } : {}),
           ...(handoff ? { handoff } : {}),
           ...(session.getModelFailure ? { getModelFailure: session.getModelFailure } : {}),
@@ -968,6 +1023,11 @@ export function createPiAgentExecutor(
               });
             }
             return;
+          }
+          if (event.type === "message_start" && (event.message.role === "user" || event.message.role === "assistant")) {
+            // A submission belongs to its exact assistant/tool turn. Newly
+            // consumed input or a later answer needs its own submission.
+            acceptedCodingCompletion = undefined;
           }
           if (event.type === "message_start" && event.message.role === "assistant") {
             suppressCurrentTurnText = false;
@@ -1145,6 +1205,10 @@ export function createPiAgentExecutor(
           emitTerminal({ requestId: request.requestId, type: "handed_off" });
           reportDiagnostic();
           return;
+        }
+        if (coding && !getAcceptedCodingCompletion()) {
+          failActiveActivities();
+          throw new PiChatAgentError("invalid_final_protocol", "coding_submission_missing");
         }
         const acceptedFinalText = result.text;
         diagnosticOutputChars = acceptedFinalText.length;

@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { TOOL_FAILURE_MESSAGES } from "@deepfield/base/tools/runtime";
 import type {
+  ToolFailureCode,
   ToolActor,
   ToolDefinition,
   ToolRunContext,
@@ -133,7 +135,7 @@ function toAgentTool(
       if (result.status === "completed") {
         const text =
           definition.model !== undefined
-            ? definition.model.formatOutput(result.output)
+            ? definition.model.formatOutput(result.output, Object.freeze({ traceId: context.traceId, actor: context.actor, toolCallId, executionId: result.executionId }))
             : deterministicOutputText(result.output);
         const original = JSON.stringify(result.output ?? null);
         const projection = toolResultProjection({ content: [{ type: "text", text }] }, definition.identity.name === "web_search");
@@ -181,11 +183,16 @@ function toAgentTool(
         return agentResult;
       }
       const failure = result.failure ?? {
-        code: "cancelled",
+        code: "cancelled" as const,
         message: "tool execution cancelled",
         retryable: false,
         attempts: result.attempts,
       };
+      const instruction = failure.code === "budget_exceeded"
+        ? "Do not call this tool again in this run. Use the results already collected and answer the user."
+        : Object.hasOwn(TOOL_FAILURE_MESSAGES, failure.code)
+          ? definition.model?.formatFailure?.(failure.code as ToolFailureCode)
+          : undefined;
       throw new PiToolExecutionError(
         `tool_failed ${JSON.stringify({
           code: failure.code,
@@ -193,9 +200,7 @@ function toAgentTool(
           retryable: failure.retryable,
           attempts: failure.attempts,
           budgetConsumed: result.budgetConsumed,
-          ...(failure.code === "budget_exceeded"
-            ? { instruction: "Do not call this tool again in this run. Use the results already collected and answer the user." }
-            : {}),
+          ...(instruction === undefined ? {} : { instruction }),
         })}`,
       );
     },

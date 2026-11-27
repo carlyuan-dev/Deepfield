@@ -21,6 +21,9 @@ it('reads the imported source, excludes credentials, and never follows source ch
   await writeFile(join(source, 'src/main.ts'), 'new source content');
   expect(await reader.read('src/main.ts')).toMatchObject({ text: 'export const amount = 15;\n' });
   expect(reader.list()).toEqual([{ path: 'src', kind: 'directory', bytes: 0 }]);
+  expect((await reader.readPage('src/main.ts')).kind).toBe('text');
+  expect((await reader.listPage('.')).complete).toBe(true);
+  expect((await reader.searchPage('.', 'amount')).matches[0]?.byteOffset).toBe(13);
   expect(reader.list('src')).toEqual([{ path: 'src/main.ts', kind: 'file', bytes: 26 }]);
   await expect(reader.read('.env')).rejects.toThrow('workspace_file_not_found');
   for (const path of ['/etc/passwd', '../source/.env', 'src/../../.env', 'src\\main.ts']) {
@@ -33,13 +36,17 @@ it('revokes reads and listings rather than retaining an old directory permission
   reader.revoke();
   await expect(pending).rejects.toThrow('workspace_scope_revoked');
   await expect(reader.read('src/main.ts')).rejects.toThrow('workspace_scope_revoked');
+  await expect(reader.readPage('src/main.ts')).rejects.toThrow('workspace_scope_revoked');
+  await expect(reader.listPage('.')).rejects.toThrow('workspace_scope_revoked');
   expect(() => reader.list()).toThrow('workspace_scope_revoked');
 });
 it('rejects tampered bytes and ancestor links before returning file content', async () => {
   const { snapshot, reader, source } = await fixture();
   await writeFile(join(snapshot.copyPath, 'src/main.ts'), 'export const amount = 99;\n');
   await expect(reader.read('src/main.ts')).rejects.toThrow('workspace_snapshot_changed');
+  await expect(reader.readPage('src/main.ts')).rejects.toThrow();
   await rm(join(snapshot.copyPath, 'src'), { recursive: true });
   await symlink(join(source, 'src'), join(snapshot.copyPath, 'src'));
   await expect(reader.read('src/main.ts')).rejects.toThrow('workspace_snapshot_changed');
+  await expect(reader.readPage('src/main.ts')).rejects.toThrow();
 });

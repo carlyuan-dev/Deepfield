@@ -7,19 +7,8 @@ export interface PublicResourceGrant {
   kind: 'reviewed-public-source'; path: string; sha256: string;
   source: { url: string; revision: string };
 }
-const protectedNames = new Set([
-  '.git', '.hg', '.svn', '.ssh', '.aws', '.azure', '.gnupg', '.config', '.codex', '.claude', '.gemini', '.kube', '.docker',
-  '.npmrc', '.pypirc', '.netrc', '.envrc', '.gitconfig', '.git-credentials', '.ds_store',
-  'secrets.json', 'deepfield.sqlite', 'deepfield.sqlite-wal', 'deepfield.sqlite-shm',
-  'trace.sqlite', 'trace.sqlite-wal', 'trace.sqlite-shm', 'trace-content.sqlite', 'trace-content.sqlite-wal', 'trace-content.sqlite-shm',
-]);
-const environments = new Set(['node_modules', '.venv', 'venv', '.pnpm-store']);
-export function snapshotOmission(name: string): 'protected' | 'dependency_environment' | undefined {
-  name = name.toLowerCase();
-  if (protectedNames.has(name) || name === '.env' || name.startsWith('.env.') || /\.(pem|key|p12|pfx)$/i.test(name)) return 'protected';
-  if (environments.has(name)) return 'dependency_environment';
-  return undefined;
-}
+import { snapshotOmission } from '../execution/workspace-path-policy.js';
+export { snapshotOmission } from '../execution/workspace-path-policy.js';
 /** Only a regular leaf can qualify; aliases and protected ancestors never do. */
 export function publicResourcePath(path: string): boolean {
   if (!path || path.length > 4096 || /[\\\x00-\x1f\x7f:]/u.test(path)) return false;

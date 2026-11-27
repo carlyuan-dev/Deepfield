@@ -40,7 +40,8 @@ export interface AgentCoordinator {
   get(taskId: string): AgentTaskView;
   list(): AgentTaskView[];
   readResult(reference: AgentResultReference, options?: { offset?: number; limit?: number }): AgentRunResult;
-  wait(runIds: string[], cursor: number, timeoutMs: number, signal?: AbortSignal): Promise<AgentWaitResult>;
+  /** Event waits include progress; terminal waits return only new terminal events. Subscriptions are unaffected. */
+  wait(runIds: string[], cursor: number, timeoutMs: number, signal?: AbortSignal, options?: { wakeOn?: 'event' | 'terminal' }): Promise<AgentWaitResult>;
   cancel(taskId: string): Promise<void>;
   close(): Promise<void>;
   snapshot(): AgentCoordinatorSnapshot;

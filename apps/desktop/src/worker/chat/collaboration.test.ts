@@ -14,6 +14,7 @@ import { createMemoryContextTransform } from './memory-context.js';
 import { createPiChatInteractionTools } from '../tools/pi-chat-interaction-tools.js';
 import type { HostClient } from '../host-client.js';
 function spawn(...titles:string[]):AssistantMessage{return assistant('',{content:titles.map((title,index)=>({type:'toolCall',id:`spawn-${index}`,name:'spawn_agent',arguments:{title,maxSearchCalls:0,instruction:`Produce ${title}`}})),stopReason:'toolUse'});}
+function finish(summary:string):AssistantMessage{return assistant('',{content:[{type:'toolCall',id:'finish',name:'finish_coding',arguments:{summary}}],stopReason:'toolUse'});}
 function runtime(scripts:FauxResponseStep[][]){
   let sessions=0; const calls:Array<{systemPrompt:string;messages:Message[];tools:string[]}>=[];
   const runtime:PiRuntime={createSession(){const faux=createFauxCore({api:'openai-completions',provider:'deepfield-llm-1',tokensPerSecond:100000});faux.setResponses(scripts[sessions++]??[assistant('unexpected')]);return {model:faux.getModel(),streamFn:(model,context,options)=>{calls.push({systemPrompt:context.systemPrompt??'',messages:structuredClone(context.messages),tools:(context.tools??[]).map(tool=>tool.name)});return faux.streamSimple(model,context,options);}};},createAgent:options=>new Agent(options)};
@@ -21,12 +22,38 @@ function runtime(scripts:FauxResponseStep[][]){
 }
 function setup(scripts:FauxResponseStep[][],rejectCheckpoint:boolean|((state:ChatCollaborationState)=>boolean)=false,memory?:{enabled:boolean;disableOnDispatch?:boolean},allowDelegation?:boolean){
   const f=runtime(scripts);const states:ChatCollaborationState[]=[];const audits:string[]=[];
-  const tools=createToolRuntime({audit:{start:async record=>{audits.push(record.tool.name);},finish:async()=>{}}});
+  const tools=createToolRuntime({audit:{start:async record=>{audits.push(record.tool.name);},finish:async()=>{}},codingHost:{request:async()=>{throw new Error('unexpected coding host operation');}}});
   const host:Pick<HostClient,'request'>={request:async(method,payload)=>{if(method==='chat.collaboration'){const state=(payload as {state:ChatCollaborationState}).state;if(!Value.Check(ChatCollaborationStateSchema,state))throw new Error('invalid collaboration checkpoint');if(typeof rejectCheckpoint==='function'?rejectCheckpoint(state):rejectCheckpoint)throw new Error('durability unavailable');states.push(structuredClone(state));if(memory?.disableOnDispatch&&state.tasks.length)memory.enabled=false;return {saved:true};}if(method==='chat.interaction')return {result:{status:'waiting'}};if(method==='memory.call')return {result:{status:'ok',useEnabled:memory?.enabled??true,validRefs:memory?.enabled?(payload as {command:{refs:unknown[]}}).command.refs:[]}};throw new Error('unexpected host method');}};
   const agent=createPiChatAgent(f.runtime,[],undefined,{},tools,undefined,undefined,'main_agent',undefined,(request,handoff)=>createPiChatInteractionTools(request,host,handoff),memory?(request,actor)=>createMemoryContextTransform(request,host,actor):undefined,{host,tools,...(allowDelegation !== undefined ? {allowDelegation} : {})});
   return {f,states,audits,agent};
 }
 describe('Chat collaboration through installed Pi',()=>{
+  it('keeps parent model waiting through child tool progress and resumes with the committed result', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let childReady = false, parentResumed = false;
+    const call = (name:string,args:any) => assistant('',{content:[{type:'toolCall',id:name,name,arguments:args}],stopReason:'toolUse'});
+    const reference = (context:{messages:Message[]}) => {
+      const reply = context.messages.find(message => message.role === 'toolResult' && message.toolName === 'spawn_agent')!;
+      return JSON.parse((reply.content[0] as {text:string}).text);
+    };
+    const x = setup([
+      [spawn('calculate'), context => call('wait_agents',{runIds:[reference(context).runId],cursor:0}),
+        context => { parentResumed = true; const ref = reference(context); return call('read_agent_result',{taskId:ref.taskId,runId:ref.runId}); },
+        context => { expect(JSON.stringify(context.messages)).toContain('The verified total is 42'); return assistant('The total is 42'); }],
+      [call('calculator',{expression:'6*7'}), async () => { childReady = true; await gate; return assistant('The verified total is 42'); }],
+    ]);
+    const events:AgentWorkerEvent[] = [];
+    const run = x.agent.run(request(),event=>events.push(event),new AbortController().signal);
+    try {
+      await vi.waitFor(() => expect(childReady).toBe(true));
+      expect(parentResumed).toBe(false);
+      expect(x.states.some(state => state.tasks.some(task => task.progress))).toBe(true);
+    } finally { release(); await run; }
+    expect(parentResumed).toBe(true);
+    expect(events).toContainEqual(expect.objectContaining({type:'completed',text:'The total is 42'}));
+  });
+
   it('withholds a Coding candidate when the loop is forced into its final tool-free turn', async () => {
     const steps=Array.from({length:31},(_,index)=>assistant('',{content:[{type:'toolCall' as const,id:`step-${index}`,name:'calculator',arguments:{expression:'1+1'}}],stopReason:'toolUse'}));
     const x=setup([[...steps,assistant('Forced final summary')]],false,undefined,false);
@@ -38,7 +65,7 @@ describe('Chat collaboration through installed Pi',()=>{
   });
 
   it.each([{modelCalls:39,remainingMs:600_000},{modelCalls:1,remainingMs:1}])('does not publish Coding completion after its execution budget is exhausted (%j)', async remaining => {
-    const first=setup([[assistant('checkpoint'), assistant('checkpoint verified')]]);
+    const first=setup([[finish('checkpoint verified')]]);
     const input=request(); input.context.coding={workspaceId:'workspace',generation:'generation',name:'project',editable:true};
     await first.agent.run(input,()=>{},new AbortController().signal);
     input.context.collaboration={...first.states.at(-1)!,...remaining,status:'running'};
@@ -49,7 +76,7 @@ describe('Chat collaboration through installed Pi',()=>{
   });
 
   it('keeps the durable Coding budget while refusing delegation in a trusted single-agent session', async () => {
-    const x=setup([[spawn('unexpected child'), assistant('Completed without delegation.'), assistant('Completed without delegation.')]],false,undefined,false);
+    const x=setup([[spawn('unexpected child'), finish('Completed without delegation.')]],false,undefined,false);
     const input=request(); input.context.coding={workspaceId:'workspace',generation:'generation',name:'project',editable:true};
     const events:AgentWorkerEvent[]=[];
     await x.agent.run(input,event=>events.push(event),new AbortController().signal);
@@ -62,7 +89,7 @@ describe('Chat collaboration through installed Pi',()=>{
   });
 
   it('completes a Coding turn through the durable checkpoint contract with its twenty-minute budget', async () => {
-    const x=setup([[assistant('Verified the repair in the isolated copy.'), assistant('Verified the repair in the isolated copy.')]]);
+    const x=setup([[finish('Verified the repair in the isolated copy.')]]);
     const input=request(); input.context.coding={workspaceId:'workspace',generation:'generation',name:'project',editable:true};
     const events:AgentWorkerEvent[]=[];
     await x.agent.run(input,event=>events.push(event),new AbortController().signal);

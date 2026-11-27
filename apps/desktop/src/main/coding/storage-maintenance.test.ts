@@ -38,3 +38,20 @@ it('expires stopped failure transport logs while retaining frozen and unknown ex
     expect((await stat(join(root,'execution-frozen'))).isDirectory()).toBe(true);
   }finally {await rm(root,{recursive:true,force:true});}
 });
+
+
+it('retains old failed roots while any durable content owner remains', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'coding-owner-prune-'));
+  const now = Date.now(), group = join(root, 'a'.repeat(36));
+  try {
+    await mkdir(join(group, 'workspace-content/references'), { recursive: true });
+    await writeFile(join(group, 'manifest.json'), JSON.stringify({ createdAt: new Date(now - 8 * 86400000).toISOString() }));
+    await writeFile(join(group, 'execution-result.json'), JSON.stringify({ status: 'cancelled', stop: 'stopped' }));
+    const pin = join(group, 'workspace-content/references/unknown-child.json');
+    await writeFile(pin, JSON.stringify({ owner: { kind: 'session', id: 'child', generation: 'unknown' } }));
+    await pruneStoppedCodingScratch(root, now);
+    expect((await stat(group)).isDirectory()).toBe(true);
+    await rm(pin); await pruneStoppedCodingScratch(root, now);
+    await expect(stat(group)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

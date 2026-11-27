@@ -45,16 +45,32 @@ test('natural code repair verifies changes, applies once after confirmation and 
     await expect(page.getByRole('dialog',{name:'代码变更'})).toContainText('calc.py');
     const conversationId=await page.evaluate(async()=>(await window.deepfield.conversations.openInitial()).active.id);
     const result=await page.evaluate(id=>window.deepfield.coding!.result(id),conversationId);
+    expect(result).not.toBeNull();
+    for (const change of result!.changes) if (change.kind !== 'deleted' && change.paged) {
+      let offset = 0, body = '';
+      for (;;) {
+        const part = await page.evaluate(({id,taskId,revision,path,offset}) =>
+          window.deepfield.coding!.changePage(id,taskId,revision,path,'after',offset),
+        {id:conversationId,taskId:result!.taskId,revision:result!.revision,path:change.path,offset});
+        expect(part.offset).toBe(offset);
+        body += part.text;
+        if (part.nextOffset === undefined) break;
+        expect(part.nextOffset).toBeGreaterThan(offset);
+        offset = part.nextOffset;
+      }
+      expect(Buffer.byteLength(body)).toBe(change.afterBytes);
+      change.after = body;
+    }
     const file=result?.changes.find(change=>change.path==='calc.py');
     expect(file?.kind).toBe('modified');
     expect(await readFile(join(fixture,'calc.py'),'utf8')).toBe(original);
     const executions = db.prepare("SELECT COUNT(*) AS total FROM tool_executions WHERE tool_name='bash'").get() as {total:number};
     expect(Number(executions.total)).toBeGreaterThan(0);
     let verifiedOutput = false;
-    for (const task of await readdir(join(data,'coding-executions'))) {
-      const directory = join(data,'coding-executions',task);
-      for (const name of await readdir(directory)) if (name.endsWith('.output.json')) {
-        const output = JSON.parse(await readFile(join(directory,name),'utf8'));
+    const workspaceRoot = join(data,'coding-workspaces');
+    for (const name of await readdir(workspaceRoot,{recursive:true})) {
+      if (name.endsWith('.output.json')) {
+        const output = JSON.parse(await readFile(join(workspaceRoot,name),'utf8'));
         // A later `diff` can return 1 after the test itself passed. Independently
         // verify the candidate below instead of assigning the shell's last code
         // to every command in a compound invocation.

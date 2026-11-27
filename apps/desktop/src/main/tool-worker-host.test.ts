@@ -466,7 +466,7 @@ describe("tool worker host lifecycle (focused revision)", () => {
 });
 
 describe('Coding native search failures', () => {
-  it.each([['execution_file_not_found', 'file_not_found'], ['execution_invalid_search', 'invalid_input']])('projects %s to the existing safe tool code', async (reason, code) => {
+  it.each([['execution_file_not_found', 'file_not_found'], ['execution_invalid_search', 'invalid_input'], ['execution_runtime_busy', 'execution_busy'], ['execution_stop_unconfirmed', 'execution_unknown'], ['execution_operation_conflict', 'invalid_input']])('projects %s to the existing safe tool code', async (reason, code) => {
     const posted: unknown[] = [];
     const host = createToolWorkerHost({ audit: fakeAudit().audit, secrets: { get: () => undefined }, postMessage: value => posted.push(value),
       coding: { assertActive: () => {}, call: async () => { throw new Error(reason); } } });

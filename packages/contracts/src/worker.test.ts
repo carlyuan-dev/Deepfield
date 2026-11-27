@@ -32,6 +32,19 @@ const chatRequest = {
   toolAccess: { network: "disabled", maxAgentTurns: 6, maxSearchCalls: 0, maxFetchCalls: 0 },
 };
 
+it('carries host-controlled child lifecycle identities and rejects arbitrary child operations or patches', () => {
+  const payload = { chatRequestId: 'root', taskId: 'task', runId: 'run', toolCallId: 'call', operation: 'start', previousRunId: 'previous' };
+  const request = { hostRequestId: 'rpc', kind: 'host.request', method: 'coding.child', payload };
+  expect(Value.Check(HostRequestSchema, request)).toBe(true);
+  expect(Value.Check(HostRequestSchema, { ...request, payload: { ...payload, operation: 'result', offset: 12000, limit: 16000 } })).toBe(true);
+  expect(Value.Check(HostRequestSchema, { ...request, payload: { ...payload, offset: -1 } })).toBe(false);
+  expect(Value.Check(HostRequestSchema, { ...request, payload: { ...payload, limit: 20001 } })).toBe(false);
+  expect(Value.Check(HostRequestSchema, { ...request, payload: { ...payload, operation: 'apply' } })).toBe(false);
+  expect(Value.Check(HostRequestSchema, { ...request, payload: { ...payload, patch: '+untrusted' } })).toBe(false);
+  expect(Value.Check(HostRequestSchema, { ...request, method: 'coding.call', payload: { chatRequestId: 'root', toolCallId: 'call', actor: 'child_agent', childRunId: 'run', command: { operation: 'write', path: 'answer.txt', text: '42', expectedVersion: null } } })).toBe(true);
+  expect(Value.Check(HostReplySchema, { hostRequestId: 'rpc', kind: 'host.reply', method: 'coding.child', ok: true, payload: { result: { editable: true } } })).toBe(true);
+});
+
 const toolRequest = {
   requestId: "r2",
   kind: "tool.run",

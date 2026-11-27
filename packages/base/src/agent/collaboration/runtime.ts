@@ -290,11 +290,14 @@ export function createAgentCoordinator(options: AgentCoordinatorOptions): AgentC
       check(Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(limit) && limit >= 1 && limit <= limits.maxResultChars, 'invalid_range');
       return { ...clone(run.result), text: run.result.text.slice(offset, offset + limit) };
     },
-    wait: async (runIds, cursor, timeoutMs, signal) => {
+    wait: async (runIds, cursor, timeoutMs, signal, waitOptions) => {
       check(Array.isArray(runIds) && runIds.length > 0 && runIds.length <= limits.maxRuns, 'invalid_runs');
       runIds.forEach(runId => runIn(state, runId)); check(Number.isSafeInteger(cursor) && cursor >= 0 && cursor <= state.cursor && Number.isSafeInteger(timeoutMs) && timeoutMs >= 0, 'invalid_wait');
-      const result = (timedOut: boolean) => ({ cursor: state.cursor, events: clone(state.events.filter(event => event.cursor > cursor && runIds.includes(event.runId))), runs: clone(runIds.map(runId => runIn(state, runId))), timedOut });
-      const changed = () => state.events.some(event => event.cursor > cursor && runIds.includes(event.runId)) || runIds.every(runId => terminal(runIn(state, runId).status));
+      check(waitOptions?.wakeOn === undefined || waitOptions.wakeOn === 'event' || waitOptions.wakeOn === 'terminal', 'invalid_wait');
+      const relevant = (event: AgentCollaborationEvent) => event.cursor > cursor && runIds.includes(event.runId)
+        && (waitOptions?.wakeOn !== 'terminal' || (event.type === 'status' && event.status !== undefined && terminal(event.status)));
+      const result = (timedOut: boolean) => ({ cursor: state.cursor, events: clone(state.events.filter(relevant)), runs: clone(runIds.map(runId => runIn(state, runId))), timedOut });
+      const changed = () => state.events.some(relevant) || runIds.every(runId => terminal(runIn(state, runId).status));
       if (signal?.aborted) throw new AgentCollaborationError('wait_aborted');
       if (changed() || timeoutMs === 0) return result(!changed());
       return new Promise((resolve,reject) => {

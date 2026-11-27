@@ -10,6 +10,41 @@ import { HostClient } from '../../worker/host-client.js';
 import { createToolRuntime } from '../../worker/tools/tool-runtime.js';
 const nativeRoot = process.env.DEEPFIELD_EXECUTION_INTERACTIVE_ROOT;
 
+it.runIf(Boolean(nativeRoot))('preserves pipeline failures and explicit shell recovery in the actual VM shell', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'coding-vm-pipelines-'));
+  const source = join(root, 'source'), storage = join(root, 'private');
+  await mkdir(source); await mkdir(storage);
+  await writeFile(join(source, 'input.txt'), 'original');
+  let session: Awaited<ReturnType<typeof openCodingExecution>> | undefined;
+  try {
+    const snapshot = await prepareWorkspaceSnapshot({ source, storage, forbiddenRoots: [] });
+    session = await openCodingExecution({ snapshot, signal: new AbortController().signal, runtime: {
+      storage, executable: process.env.DEEPFIELD_EXECUTION_INTERACTIVE_HELPER ?? join(nativeRoot!, 'native-build/debug/DeepfieldExecutionProbe'),
+      runtimeRoot: process.env.DEEPFIELD_EXECUTION_RUNTIME_ROOT ?? join(nativeRoot!, 'prepared-runtime'),
+      kernel: join(nativeRoot!, 'vmlinux'), supervisor: resolve('apps/desktop/native/execution/guest-supervisor.py'),
+    } });
+    const cases = [
+      { command: "(printf 'diagnostic\\n'; exit 7) | tail -1", code: 7, output: 'diagnostic\n' },
+      { command: "printf 'verified\\n' | cat", code: 0, output: 'verified\n' },
+      { command: "(exit 7) | cat || printf recovered", code: 0, output: 'recovered' },
+      { command: "printf 'failed is ordinary data'", code: 0, output: 'failed is ordinary data' },
+      { command: "(exit 7) | cat; printf subsequent", code: 0, output: 'subsequent' },
+      { command: 'yes diagnostic | head -1', code: 141, output: 'diagnostic\n' },
+    ];
+    for (const [index, test] of cases.entries()) {
+      expect(await session.exec(`pipeline-${index}`, test.command, 5)).toMatchObject({ exitCode: test.code, output: test.output, timedOut: false });
+    }
+    expect(await session.exec('after-pipelines', 'printf still-usable', 5)).toMatchObject({ exitCode: 0, output: 'still-usable' });
+    await session.close();
+    expect(session.terminal).toMatchObject({ status: 'completed', stop: 'stopped' });
+    expect(await readFile(join(source, 'input.txt'), 'utf8')).toBe('original');
+  } finally {
+    await session?.cancel();
+    async function unlock(path: string) { await chmod(path, 0o700); for (const item of await readdir(path, { withFileTypes: true })) if (item.isDirectory()) await unlock(join(path, item.name)); }
+    await unlock(root); await rm(root, { recursive: true, force: true });
+  }
+}, 120_000);
+
 it.runIf(Boolean(nativeRoot))('imports and exports a 1000-file project above the old byte and manifest limits without changing its source', async () => {
   const root = await mkdtemp(join(tmpdir(), 'coding-vm-project-'));
   const source = join(root, 'source'), storage = join(root, 'private');

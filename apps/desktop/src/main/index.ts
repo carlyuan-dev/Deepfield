@@ -1,3 +1,4 @@
+import { usesOfficialOpenAIResponses } from "@deepfield/base/model/runtime";
 import { configureElectronModelTransport } from "../shared/electron-model-transport.js";
 import { bindCodingRequest } from "./coding/request-binding.js";
 import { pruneStoppedExecutionScratch } from './coding/storage-maintenance.js';
@@ -130,7 +131,7 @@ function startAgentWorker(
       catch { return { status: "unavailable", message: "代码执行环境尚未就绪。当前仍可读取项目文件；需要使用带执行组件的 macOS 26 Apple Silicon 应用包。" }; }
       codingHost.assertActive(id);
       return codingAuthorization.request(interactionHost.coordinator, { conversationId, requestId: id, toolCallId }, workspace, () => codingHost!.assertActive(id));
-    }, assertActive: id => { if (!codingHost) throw new Error("coding_unavailable"); codingHost.assertActive(id); }, call: (id, command, toolCallId) => codingHost?.call(id, command, toolCallId) ?? Promise.reject(new Error("coding_unavailable")) },
+    }, assertActive: id => { if (!codingHost) throw new Error("coding_unavailable"); codingHost.assertActive(id); }, call: (id, command, toolCallId, childRunId) => codingHost?.call(id, command, toolCallId, childRunId) ?? Promise.reject(new Error("coding_unavailable")), child: (id, command) => codingHost?.child(id, command) ?? Promise.reject(new Error("coding_unavailable")) },
     collaboration: { save: async (requestId, state) => {
       if (!appRuntime) throw new Error("chat_unavailable");
       await appRuntime.chatService.saveCollaboration(requestId, state);
@@ -320,16 +321,18 @@ void app.whenReady().then(async () => {
             const coding = await codingHost?.begin(request.requestId, request.context.conversationId,
               editable && executionRuntime ? async (snapshot, signal) => {
                 signal.throwIfAborted();
-                return withRuntimeLease(await executionRuntime!.acquire(), runtime => openCodingExecution({ snapshot, signal,
+                const lease = await executionRuntime!.acquire();
+                return withRuntimeLease(lease, runtime => openCodingExecution({ snapshot, signal,
+                  childRuntime: () => executionRuntime!.acquireChild(lease),
                   runtime: { ...runtime, storage: join(userDataRoot, "coding-executions") },
                 }));
-              } : undefined);
+              } : undefined, usesOfficialOpenAIResponses(request.llm) ? { structuredValidation: true } : undefined);
             const boundRequest = bindCodingRequest(request, coding);
             delegatedCleanup = true;
             yield* codingTurnLifecycle(() => client.send(boundRequest), async successful => {
               if (!successful) codingHost?.cancel(request.requestId);
-              await codingHost?.end(request.requestId);
-            });
+              return await codingHost?.end(request.requestId);
+            }, coding?.editable === true ? request.requestId : undefined);
           } finally {
             if (!delegatedCleanup) { codingHost?.cancel(request.requestId); await codingHost?.end(request.requestId); }
           }

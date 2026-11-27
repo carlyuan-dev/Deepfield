@@ -10,6 +10,8 @@ Tools 提供工具定义、参数与结果校验、注册、授权检查、执�
 
 Worker 负责注册清单、工具授权选择、额度值、SearchSessionRegistry 与结束 trace 时的资源释放。`ToolAccessPolicy` 的联网／Agent 轮次策略与 Worker `ToolRunRequest` 留在 contracts。会话、HITL、Capability 工具由上层实现。Pi 适配器仍在 Worker，负责模型文本投影与可信结果 WeakMap，供上层证据处理使用。
 
+工具定义可通过 `model.formatFailure(code)` 提供可选的模型纠错提示。该函数仅接收固定错误码，使用可信静态说明，不接收原始参数或异常。Worker 在失败审计完成后附加提示，保留原错误码、重试信息和预算状态；预算耗尽提示优先。提示不触发自动重试，也不改变权限或参数校验。
+
 ## 执行、审计与取消
 
 `ToolRunner.execute(call, context, signal, onEvent)` 校验输入与可信授权快照，预留预算及并发槽位，调用审计 start 后执行工具。`ToolDefinition.execute(input, context, signal, onProgress)` 接收该次调用的上下文和取消信号。注册后的定义与授权快照保持隔离，执行器不能修改调用方授权。

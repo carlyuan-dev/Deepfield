@@ -76,7 +76,7 @@ function descriptor(value: unknown, pin: Pin): Descriptor {
 
 /** Host downloads only. Package code and pip run exclusively in the task VM. */
 export async function preparePythonDependencies(options: {
-  files: { path: string; contentBase64: string }[]; cache: string; signal: AbortSignal;
+  files: { path: string; contentBase64: string }[]; sourceSha256?: string; cache: string; signal: AbortSignal;
 }): Promise<PythonDependencies | undefined> {
   options.signal.throwIfAborted();
   const manifest = options.files.find(file => file.path === 'requirements.txt');
@@ -89,7 +89,8 @@ export async function preparePythonDependencies(options: {
   if (!required.length) return undefined;
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(120_000)]);
   const requirementsSha256 = hash(raw);
-  const sourceSha256 = hash(JSON.stringify(options.files.map(file => [file.path, hash(Buffer.from(file.contentBase64, 'base64'))]).sort()));
+  const sourceSha256 = options.sourceSha256 ?? hash(JSON.stringify(options.files.map(file => [file.path, hash(Buffer.from(file.contentBase64, 'base64'))]).sort()));
+  if (!/^[a-f0-9]{64}$/u.test(sourceSha256)) throw new Error('execution_source_identity');
   const manifestKey = hash(JSON.stringify(required));
   const manifests = join(options.cache, 'manifests'), wheelsPath = join(options.cache, 'wheels');
   await mkdir(manifests, { recursive: true, mode: 0o700 }); await mkdir(wheelsPath, { recursive: true, mode: 0o700 });

@@ -6,6 +6,8 @@ import { arch, platform, release } from 'node:os';
 
 export interface ExecutionRuntime {
   executable: string; runtimeRoot: string; kernel: string; supervisor: string;
+  /** Host-owned bounded VM slot; never provided by a model. */
+  slotId?: string;
 }
 export interface ExecutionRuntimeStatus {
   state: 'unprepared' | 'preparing' | 'ready' | 'repairing' | 'failed' | 'blocked';
@@ -15,17 +17,18 @@ export interface ExecutionRuntimeStatus {
 }
 export interface ExecutionRuntimeLease {
   runtime: ExecutionRuntime;
-  /** Release only after trusted backend stop evidence. Unknown stop blocks this manager until restart. */
+  /** Release only after trusted backend stop evidence. Unknown stop blocks this manager; native slots require trusted stop or a new system boot. */
   release(stop?: 'stopped' | 'unknown'): void;
 }
 
 const VERSION = 'python-node-typescript-v2';
 const messages: Record<string, string> = {
+  execution_scope_closed: '父执行任务已结束，不能再创建子环境。',
   execution_platform_unsupported: '执行环境需要 Apple Silicon 和 macOS 26 或更高版本。',
   execution_component_missing: '应用内的执行组件缺失或不可用，请重新安装应用。',
   execution_space_insufficient: '磁盘可用空间不足，请释放空间后重试。',
   execution_runtime_busy: '执行环境正在使用或准备中，请稍后重试。',
-  execution_runtime_blocked: '无法确认上一任务已停止。请重启应用后再使用或修复执行环境。',
+  execution_runtime_blocked: '无法确认上一任务已停止。请重新启动电脑后再使用执行环境。',
   execution_runtime_corrupt: '执行环境校验失败，请重试准备或修复环境。',
   execution_prepare_timed_out: '执行环境准备超时，请重试。',
   execution_prepare_output_limit: '执行环境准备输出异常，请重试。',
@@ -42,18 +45,17 @@ function diagnostic(value: unknown): string {
     .replace(/\bsk-[\w-]{12,}/g, '[redacted]').slice(-16 * 1024);
 }
 
-/** Activates the fixed offline bundle and owns the single task lease. */
+/** Owns one root task group with bounded, separately locked VM slots. */
 export class ExecutionRuntimeManager {
   private operation: Promise<ExecutionRuntime> | undefined;
   private state: ExecutionRuntimeStatus['state'] = 'unprepared';
   private lastError: ExecutionRuntimeStatus['lastError'];
   private runtime: ExecutionRuntime | undefined;
-  private reserved = false;
-  private leased = false;
+  private readonly slots = new Map<number, { lease?: ExecutionRuntimeLease; state: 'reserved' | 'active' | 'stopped' | 'unknown' }>();
   constructor(private readonly bundleRoot: string, private readonly storageRoot: string) {}
 
   getStatus(): ExecutionRuntimeStatus {
-    return { state: this.state, version: VERSION, activeTasks: this.reserved || this.leased ? 1 : 0,
+    return { state: this.state, version: VERSION, activeTasks: [...this.slots.values()].filter(slot => slot.state !== 'stopped').length,
       ...(this.lastError ? { lastError: { ...this.lastError } } : {}) };
   }
 
@@ -61,33 +63,59 @@ export class ExecutionRuntimeManager {
     if (this.state === 'blocked') return Promise.reject(new ExecutionRuntimeError('execution_runtime_blocked'));
     if (this.operation) return this.operation;
     // A leased task owns this generation; never validate/rebuild beneath it.
-    if (this.leased && this.runtime) return Promise.resolve({ ...this.runtime });
+    if ([...this.slots.values()].some(slot => slot.state === 'active') && this.runtime) return Promise.resolve({ ...this.runtime });
     return this.start(false);
   }
 
-  async acquire(): Promise<ExecutionRuntimeLease> {
+  acquire(): Promise<ExecutionRuntimeLease> { return this.reserve(); }
+
+  acquireChild(parent: ExecutionRuntimeLease): Promise<ExecutionRuntimeLease> {
+    const root = this.slots.get(0);
+    if (!root || root.state !== 'active' || root.lease !== parent) {
+      return Promise.reject(new ExecutionRuntimeError('execution_scope_closed'));
+    }
+    return this.reserve(parent);
+  }
+
+  private async reserve(parent?: ExecutionRuntimeLease): Promise<ExecutionRuntimeLease> {
     if (this.state === 'blocked') throw new ExecutionRuntimeError('execution_runtime_blocked');
-    if (this.reserved || this.leased || this.state === 'repairing') throw new ExecutionRuntimeError('execution_runtime_busy');
-    // Reserve synchronously before awaiting preparation, so repair cannot slip in.
-    this.reserved = true;
+    if (this.state === 'repairing' || (!parent && this.slots.size)) throw new ExecutionRuntimeError('execution_runtime_busy');
+    // One parent and two isolated children; reserve capacity before any await.
+    const id = parent ? [1, 2].find(slot => !this.slots.has(slot)) : 0;
+    if (id === undefined || this.slots.has(id)) throw new ExecutionRuntimeError('execution_runtime_busy');
+    const slot: { lease?: ExecutionRuntimeLease; state: 'reserved' | 'active' | 'stopped' | 'unknown' } = { state: 'reserved' };
+    this.slots.set(id, slot);
     try {
       const runtime = await this.prepare();
-      this.leased = true;
+      // Another slot may become unknown while preparation yields.
+      if (this.getStatus().state === 'blocked') throw new ExecutionRuntimeError('execution_runtime_blocked');
+      if (parent && (this.slots.get(0)?.state !== 'active' || this.slots.get(0)?.lease !== parent)) throw new ExecutionRuntimeError('execution_scope_closed');
       let released = false;
-      return { runtime, release: (stop = 'stopped') => {
+      const lease: ExecutionRuntimeLease = { runtime: { ...runtime, slotId: `slot-${id}` }, release: (stop = 'stopped') => {
         if (released) return;
         released = true;
         if (stop === 'unknown') {
+          slot.state = 'unknown';
           this.state = 'blocked';
           this.lastError = { code: 'execution_runtime_blocked', message: messages.execution_runtime_blocked! };
-        } else this.leased = false;
+        } else {
+          slot.state = 'stopped';
+          if (id !== 0) this.slots.delete(id);
+          if (this.slots.size === 1 && this.slots.get(0)?.state === 'stopped') this.slots.clear();
+        }
       } };
-    } finally { this.reserved = false; }
+      slot.lease = lease; slot.state = 'active';
+      return lease;
+    } catch (error) {
+      this.slots.delete(id);
+      if (this.slots.size === 1 && this.slots.get(0)?.state === 'stopped') this.slots.clear();
+      throw error;
+    }
   }
 
   repair(): Promise<ExecutionRuntime> {
     if (this.state === 'blocked') return Promise.reject(new ExecutionRuntimeError('execution_runtime_blocked'));
-    if (this.reserved || this.leased) return Promise.reject(new ExecutionRuntimeError('execution_runtime_busy'));
+    if (this.slots.size) return Promise.reject(new ExecutionRuntimeError('execution_runtime_busy'));
     if (this.operation) return this.state === 'repairing' ? this.operation : Promise.reject(new ExecutionRuntimeError('execution_runtime_busy'));
     return this.start(true);
   }

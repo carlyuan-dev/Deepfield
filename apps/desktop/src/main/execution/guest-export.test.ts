@@ -3,6 +3,7 @@ import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, test } from 'vitest';
+import { createWorkspaceBudget } from './workspace-content-store.js';
 import { receiveGuestExport, freezeGuestExport } from './guest-export.js';
 const roots: string[] = [];
 afterEach(async () => {
@@ -23,10 +24,29 @@ function frames() {
 }
 async function* wire(values: unknown[]) { for (const value of values) yield Buffer.from(JSON.stringify(value) + '\n'); }
 
+test('paged export validates the complete inventory before accepting content', async () => {
+  const root = await storage();
+  const files = Array.from({ length: 257 }, (_, index) => ({ path: `file-${index}`, type: 'file', bytes: 0, sha256: createHash('sha256').update('').digest('hex') }));
+  const values: Record<string, unknown>[] = [
+    { kind: 'ready' }, { kind: 'quiescent' },
+    { kind: 'manifestBegin', protocol: 2, count: files.length, totalBytes: 0, manifestBytes: Buffer.byteLength(JSON.stringify(files)) },
+    { kind: 'manifestPage', offset: 0, files: files.slice(0, 256) },
+    { kind: 'manifestPage', offset: 256, files: files.slice(256) }, { kind: 'manifestEnd' },
+    ...files.map((_, index) => ({ kind: 'fileEnd', index })), { kind: 'exportEnd' },
+  ];
+  const received = await receiveGuestExport({ ...identity, storage: root, stream: wire(values.map(row => ({ ...identity, ...row }))) });
+  expect(received.files.map(row => row.path)).toEqual(files.map(row => row.path));
+  expect(await readFile(join(received.storagePath, '256'))).toEqual(Buffer.alloc(0));
+  for (const broken of [values.filter((_, index) => index !== 4), values.map(row => row.kind === 'manifestBegin' ? { ...row, totalBytes: 1 } : row)]) {
+    await expect(receiveGuestExport({ ...identity, storage: root, stream: wire(broken.map(row => ({ ...identity, ...row }))) })).rejects.toThrow('guest_manifest');
+  }
+});
+
 test('receives bytes but only publishes a read-only candidate after matching host stop evidence', async () => {
   const root = await storage();
-  const received = await receiveGuestExport({ ...identity, storage: root, stream: wire(frames()) });
-  const result = await freezeGuestExport(received, async () => ({ ...identity, state: 'stopped' }));
+  const budget = createWorkspaceBudget(root);
+  const received = await receiveGuestExport({ ...identity, storage: root, stream: wire(frames()), budget });
+  const result = await freezeGuestExport(received, async () => ({ ...identity, state: 'stopped' }), budget);
   expect(await readFile(join(result.storagePath, '0'), 'utf8')).toBe('OK');
   expect(JSON.parse(await readFile(join(result.storagePath, 'manifest.json'), 'utf8'))).toMatchObject({ ...identity, version: 1 });
   expect((await readdir(root)).every(name => name.startsWith('candidate-'))).toBe(true);
@@ -37,7 +57,7 @@ test('rejects missing quiescence, wrong generation, unordered data and incomplet
   const cases = [frames().filter(x => x.kind !== 'quiescent'), frames().map(x => ({ ...x, generation: 'other' })),
     frames().map(x => x.kind === 'data' ? { ...x, index: 1 } : x), frames().slice(0, -1), [...frames(), { ...identity, kind: 'data' }]];
   for (const values of cases) {
-    await expect(receiveGuestExport({ ...identity, storage: root, stream: wire(values) })).rejects.toThrow();
+    await expect(receiveGuestExport({ ...identity, storage: root, stream: wire(values), budget: createWorkspaceBudget(root) })).rejects.toThrow();
     expect(await readdir(root)).toEqual([]);
   }
 });

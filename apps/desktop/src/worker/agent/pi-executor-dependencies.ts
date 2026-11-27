@@ -34,5 +34,7 @@ export interface PiAgentExecutorOptions {
   diagnosticSink?: (diagnostic: PiRunDiagnostic) => void;
   handoff?: ExecutionHandoff;
   hasPendingMessages?: () => boolean;
+  /** Monotonic host fact: this request coordinator has held at least one task. */
+  hasRequestCollaborationTasks?: () => boolean;
   observeModelRequest?: ModelRequestObserver;
 }

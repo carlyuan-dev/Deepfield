@@ -1,6 +1,8 @@
+import { resolveWorkspaceLink, validateWorkspaceLinks, type LinkTreeEntry } from '../execution/workspace-links.js';
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, realpath, rm, statfs, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readlink, symlink, realpath, rm, statfs, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
+import { EXECUTION_MAX_FILES, EXECUTION_MAX_BYTES, EXECUTION_MAX_FILE, EXECUTION_MAX_ENTRIES, WORKSPACE_SCAN_MAX_ENTRIES } from '../execution/limits.js';
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isPublicSourceResource, publicResourcePath, snapshotOmission, validatePublicResourceGrants, type PublicResourceGrant } from './public-source-resource.js';
 export { snapshotOmission } from './public-source-resource.js';
@@ -22,6 +24,9 @@ export interface WorkspaceSnapshot {
   createdAt: string;
   files: SnapshotFile[];
   directories: string[];
+  links?: { path: string; target: string }[];
+  /** Older snapshots did not persist directory permissions. */
+  directoryModes?: Record<string, number>;
   omitted: { path: string; reason: OmissionReason }[];
   publicResourceGrants?: PublicResourceGrant[];
 }
@@ -57,7 +62,7 @@ export async function prepareWorkspaceSnapshot(options: PrepareOptions): Promise
   const signal = options.signal;
   signal?.throwIfAborted();
   const publicResourceGrants = validatePublicResourceGrants(options.publicResourceGrants);
-  const limits = options.limits ?? { files: 50_000, bytes: 2 * 1024 ** 3 };
+  const limits = options.limits ?? { files: EXECUTION_MAX_FILES, bytes: EXECUTION_MAX_BYTES };
   if (!Number.isSafeInteger(limits.files) || limits.files < 1 || !Number.isSafeInteger(limits.bytes) || limits.bytes < 1) throw new Error("workspace_invalid_limits");
   const source = await selectedDirectory(options.source);
   if (source.split(sep).some(part => snapshotOmission(part) === "protected")) throw new Error("workspace_protected_source");
@@ -68,28 +73,41 @@ export async function prepareWorkspaceSnapshot(options: PrepareOptions): Promise
   const rootInfo = await lstat(source);
   const files: SnapshotFile[] = [];
   const directories: string[] = [];
+  const directoryModes: Record<string, number> = Object.create(null);
   const directoryVersions: { path: string; device: number; inode: number; mtimeMs: number; ctimeMs: number }[] = [];
   const omitted: WorkspaceSnapshot["omitted"] = [];
   const planned: { path: string; device: number; inode: number; bytes: number; mtimeMs: number; ctimeMs: number; mode: number; publicHash?: string }[] = [];
+  const links: { path: string; target: string }[] = [];
+  const linkVersions: { path: string; target: string; device: number; inode: number; mtimeMs: number; ctimeMs: number }[] = [];
   let totalBytes = 0;
   let entries = 0;
   async function scan(directory: string, prefix: string): Promise<void> {
     signal?.throwIfAborted();
     const before = await lstat(directory);
     if (!before.isDirectory() || before.isSymbolicLink() || await realpath(directory) !== directory) throw new Error("workspace_source_changed");
+    if (prefix) directoryModes[prefix] = before.mode & 0o777;
     directoryVersions.push({ path: directory, device: before.dev, inode: before.ino, mtimeMs: before.mtimeMs, ctimeMs: before.ctimeMs });
     for (const name of (await readdir(directory)).sort()) {
       signal?.throwIfAborted();
-      if (++entries > limits.files) throw new Error("workspace_capacity_files");
+      if (++entries > WORKSPACE_SCAN_MAX_ENTRIES) throw new Error("workspace_capacity_scan");
       const path = prefix ? `${prefix}/${name}` : name;
       const forbidden = forbiddenRoots.some(root => contains(root, join(directory, name)));
       const omission = forbidden ? "protected" : snapshotOmission(name);
       if (omission && (forbidden || !publicResourcePath(path))) { omitted.push({ path, reason: omission }); continue; }
       const absolute = join(directory, name);
       const info = await lstat(absolute);
-      if (info.isSymbolicLink()) { omitted.push({ path, reason: "symbolic_link" }); continue; }
+      if (info.isSymbolicLink()) {
+        if (omission || info.dev !== rootInfo.dev) { omitted.push({ path, reason: "symbolic_link" }); continue; }
+        linkVersions.push({ path, target: await readlink(absolute), device: info.dev, inode: info.ino, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs });
+        if (directories.length + planned.length + linkVersions.length > EXECUTION_MAX_ENTRIES) throw new Error('workspace_capacity_entries');
+        continue;
+      }
       if (info.dev !== rootInfo.dev) { omitted.push({ path, reason: "mount" }); continue; }
-      if (info.isDirectory()) { if (omission) omitted.push({ path, reason: omission }); else { directories.push(path); await scan(absolute, path); } continue; }
+      if (info.isDirectory()) { if (omission) omitted.push({ path, reason: omission }); else {
+        directories.push(path);
+        if (directories.length + planned.length + linkVersions.length > EXECUTION_MAX_ENTRIES) throw new Error('workspace_capacity_entries');
+        await scan(absolute, path);
+      } continue; }
       if (!info.isFile()) { omitted.push({ path, reason: "special_file" }); continue; }
       if (info.nlink !== 1) { omitted.push({ path, reason: "hard_link" }); continue; }
       let publicHash: string | undefined;
@@ -108,13 +126,27 @@ export async function prepareWorkspaceSnapshot(options: PrepareOptions): Promise
         } finally { await handle.close(); }
       }
       totalBytes += info.size;
+      if (info.size > EXECUTION_MAX_FILE) throw new Error('workspace_capacity_file');
       if (totalBytes > limits.bytes) throw new Error("workspace_capacity_bytes");
       planned.push({ path, device: info.dev, inode: info.ino, bytes: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, mode: info.mode & 0o777, ...(publicHash ? { publicHash } : {}) });
+      if (planned.length > limits.files) throw new Error('workspace_capacity_files');
+      if (directories.length + planned.length + linkVersions.length > EXECUTION_MAX_ENTRIES) throw new Error('workspace_capacity_entries');
     }
     const after = await lstat(directory);
     if (before.ino !== after.ino || before.dev !== after.dev || before.mtimeMs !== after.mtimeMs) throw new Error("workspace_source_changed");
   }
   await scan(source, "");
+  const inventory = new Map<string, LinkTreeEntry>([
+    ...directories.map(path => [path, { path, kind: 'directory' }] as [string, LinkTreeEntry]),
+    ...planned.map(row => [row.path, { path: row.path, kind: 'file' }] as [string, LinkTreeEntry]),
+    ...linkVersions.map(row => [row.path, { path: row.path, kind: 'symlink', target: row.target }] as [string, LinkTreeEntry]),
+  ]);
+  for (const row of linkVersions) {
+    try { resolveWorkspaceLink(inventory, row.path); links.push({ path: row.path, target: row.target }); }
+    catch { omitted.push({ path: row.path, reason: 'symbolic_link' }); }
+  }
+  const admittedLinks = new Set(links.map(link => link.path));
+  validateWorkspaceLinks([...inventory.values()].filter(row => row.kind !== 'symlink' || admittedLinks.has(row.path)));
   const free = await statfs(storage);
   if (free.bavail * free.bsize < totalBytes + 16 * 1024 ** 2) throw new Error("workspace_capacity_disk");
   signal?.throwIfAborted();
@@ -161,6 +193,11 @@ export async function prepareWorkspaceSnapshot(options: PrepareOptions): Promise
         } finally { await target.close(); }
       } finally { await handle.close(); }
     }
+    for (const row of linkVersions) {
+      const current = await lstat(join(source, row.path));
+      if (!current.isSymbolicLink() || current.dev !== row.device || current.ino !== row.inode || current.mtimeMs !== row.mtimeMs || current.ctimeMs !== row.ctimeMs || await readlink(join(source, row.path)) !== row.target) throw new Error('workspace_source_changed');
+    }
+    for (const row of links) await symlink(row.target, join(copyPath, row.path));
     signal?.throwIfAborted();
     for (const directory of directoryVersions) {
       signal?.throwIfAborted();
@@ -171,7 +208,7 @@ export async function prepareWorkspaceSnapshot(options: PrepareOptions): Promise
     if (finalRoot.ino !== rootInfo.ino || finalRoot.dev !== rootInfo.dev || finalRoot.isSymbolicLink()) throw new Error("workspace_source_changed");
     const snapshot: WorkspaceSnapshot = {
       version: 1, id, sourcePath: source, sourceIdentity: { device: rootInfo.dev, inode: rootInfo.ino },
-      storagePath, copyPath, createdAt: new Date().toISOString(), files, directories, omitted,
+      storagePath, copyPath, createdAt: new Date().toISOString(), files, directories, directoryModes, links, omitted,
       ...(publicResourceGrants.length ? { publicResourceGrants } : {}),
     };
     await writeFile(join(storagePath, "manifest.json"), JSON.stringify(snapshot), { flag: "wx", mode: 0o600 });

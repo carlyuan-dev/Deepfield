@@ -1,4 +1,5 @@
 import type { Static, TSchema } from "typebox";
+import type { ToolFailureCode } from "./errors.js";
 import type { ToolIdentity } from "./contracts.js";
 import type { ToolMeterCategory } from "./budget-contract.js";
 import type { ToolSet } from "./tool-set.js";
@@ -13,6 +14,8 @@ export type ToolActor =
   | "developer_probe";
 
 export interface ToolRunContext {
+  /** Assigned by the Runner, matching the audited execution identity. */
+  readonly executionId?: string;
   traceId: string;
   actor: ToolActor;
   projectId?: string;
@@ -85,6 +88,10 @@ export interface ToolDefinition<TInput extends TSchema, TOutput extends TSchema>
   readonly retry: ToolRetryPolicy;
   readonly concurrency: number;
   readonly meter: ToolMeter;
-  readonly model?: { readonly formatOutput: (output: Static<TOutput>) => string };
+  readonly model?: {
+    readonly formatOutput: (output: Static<TOutput>, context?: Readonly<Pick<ToolRunContext, "traceId" | "actor" | "toolCallId" | "executionId">>) => string;
+    /** Trusted recovery copy from a stable code only; never receives raw input or exceptions. */
+    readonly formatFailure?: (code: ToolFailureCode) => string | undefined;
+  };
   readonly execute: ToolExecutor<Static<TInput>, Static<TOutput>>;
 }

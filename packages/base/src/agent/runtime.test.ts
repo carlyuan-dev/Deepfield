@@ -57,6 +57,40 @@ describe("Base Agent independent execution", () => {
     expect(f.executed).toEqual(["network", "local"]);
   });
 
+  it("enables deferred registered tools only on later turns, preserves implementations and never revives withdrawn tools", async () => {
+    const first = answer("", "local");
+    first.content.push({ type: "toolCall", id: "guessed-deferred", name: "deferred", arguments: {} });
+    const second = answer("", "deferred");
+    second.content.push({ type: "toolCall", id: "injected", name: "unregistered", arguments: {} });
+    const f = fixture([first, second, answer("", "local"), answer("", "deferred"), answer("final")]);
+    const local = f.tool("local"), deferred = f.tool("deferred");
+    const replacement = { ...deferred, execute: async () => { throw new Error("replacement must never run"); } };
+    let turn = 0;
+    const results: Array<{ toolCallId: string; isError: boolean }> = [];
+    const run = createPiAgentRun({
+      initialState: { model: f.session.model, tools: [local] }, streamFn: f.session.streamFn,
+      prepareNextTurnWithContext: context => ({ context: { ...context.context,
+        tools: ++turn === 1 ? [local, replacement, f.tool("unregistered")] : turn === 2 ? [local] : [local, deferred] } }),
+    }, { maxAgentTurns: 5, registeredTools: [local, deferred] });
+    run.subscribe(event => { if (event.type === "tool_execution_end") results.push({ toolCallId: event.toolCallId, isError: event.isError }); });
+    expect(await run.run("work", new AbortController().signal)).toEqual({ status: "completed", text: "final" });
+    expect(f.calls.map(call => call.tools)).toEqual([["local"], ["local", "deferred"], ["local"], ["local"], []]);
+    expect(f.executed).toEqual(["local", "deferred", "local"]);
+    expect(results).toContainEqual({ toolCallId: "guessed-deferred", isError: true });
+    expect(results).toContainEqual({ toolCallId: "injected", isError: true });
+    expect(results).toContainEqual({ toolCallId: "deferred", isError: true });
+    expect(f.calls.at(-1)).toEqual({ tools: [], toolChoice: "none" });
+  });
+
+  it.each(["unknown initial", "conflicting initial", "duplicate registration"])("rejects ambiguous explicit tool registration: %s", mode => {
+    const f = fixture([answer("unused")]);
+    const local = f.tool("local");
+    expect(() => createPiAgentRun({ initialState: { model: f.session.model,
+      tools: mode === "unknown initial" ? [f.tool("other")] : mode === "conflicting initial" ? [{ ...local }] : [local] }, streamFn: f.session.streamFn,
+    }, { maxAgentTurns: 3, registeredTools: mode === "duplicate registration" ? [local, { ...local }] : [local] })).toThrow(/tool_registration/);
+    expect(f.calls).toEqual([]);
+  });
+
   it("enforces the private turn limit when a scenario clears Pi's mutable newMessages", async () => {
     const f = fixture([
       answer("", "local"), answer("", "local"), answer("", "local"), answer("", "local"), answer("final"),

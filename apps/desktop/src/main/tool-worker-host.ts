@@ -12,7 +12,7 @@ import type { ConversationRepositories } from "./conversation-reader.js";
 import { createRepositoryConversationReader } from "./conversation-reader.js";
 
 export interface ToolWorkerHostOptions {
-  coding?: { prepareApply?(requestId: string, toolCallId: string): Promise<unknown>; prepare?(requestId: string, toolCallId: string): Promise<unknown>; assertActive(requestId: string): void; call(requestId: string, command: import("@deepfield/contracts").CodingCommand, toolCallId?: string): Promise<unknown> };
+  coding?: { prepareApply?(requestId: string, toolCallId: string): Promise<unknown>; prepare?(requestId: string, toolCallId: string): Promise<unknown>; assertActive(requestId: string): void; call(requestId: string, command: import("@deepfield/contracts").CodingCommand, toolCallId?: string, childRunId?: string): Promise<unknown>; child?(requestId: string, command: import("./coding/child-execution-group.js").CodingChildCommand): Promise<unknown> };
   /** The host checks the originating request/root; the Worker cannot choose a foreign trace. */
   traceForMemory?(requestId: string, toolCallId: string, trace: TraceScope | undefined): TraceScope | undefined;
   collaboration?: { save(requestId: string, state: import("@deepfield/contracts").ChatCollaborationState): Promise<void> };
@@ -35,6 +35,7 @@ export interface ToolWorkerHost {
 
 const HOST_RPC_METHODS = new Set<HostRpcMethod>([
   "coding.call",
+  "coding.child",
   "coding.prepare",
   "chat.collaboration",
   "memory.call",
@@ -124,25 +125,46 @@ export function createToolWorkerHost(options: ToolWorkerHostOptions): ToolWorker
         if (!disposed) reply(options.postMessage, { hostRequestId, kind: "host.reply", method, ok: true, payload: { result } });
         return;
       }
+      if (method === "coding.child") {
+        if (!options.coding?.child) throw new Error("coding_unavailable");
+        options.coding.assertActive(request.payload.chatRequestId);
+        let result: unknown;
+        try { result = await options.coding.child(request.payload.chatRequestId, request.payload); }
+        catch (error) {
+          if (request.payload.operation !== 'integrate') throw error;
+          const reason = error instanceof Error ? error.message : '';
+          const code = reason === 'execution_version_conflict' ? 'version_conflict'
+            : reason === 'coding_child_review_required' || reason === 'coding_child_busy' || reason === 'coding_child_result_unavailable' || reason === 'execution_dependency_manifest_changed' ? 'execution_unavailable'
+            : reason === 'execution_outcome_unconfirmed' || reason === 'execution_reconcile_required' ? 'execution_unknown' : 'executor_failed';
+          result = { status: 'error', code, ...(reason === 'execution_dependency_manifest_changed' ? { message: '依赖清单变更暂不支持集成。父工作区保持不变。' } : reason === 'coding_child_review_required' ? { message: '请先读取完整子任务差异，使用 changeOffset 继续读取剩余部分。' } : {}) };
+        }
+        options.coding.assertActive(request.payload.chatRequestId);
+        if (!disposed) reply(options.postMessage, { hostRequestId, kind: "host.reply", method, ok: true, payload: { result } });
+        return;
+      }
       if (method === "coding.call") {
         if (!options.coding) throw new Error("coding_unavailable");
         let result: unknown;
         try {
-          if (request.payload.actor === "child_agent" && (request.payload.command.operation === "write" || request.payload.command.operation === "exec")) throw new Error("coding_permission_denied");
-          result = await options.coding.call(request.payload.chatRequestId, request.payload.command, request.payload.toolCallId);
+          if (request.payload.actor === "child_agent" && !request.payload.childRunId && (request.payload.command.operation === "write" || request.payload.command.operation === "exec")) throw new Error("coding_permission_denied");
+          if (request.payload.childRunId && request.payload.actor !== "child_agent") throw new Error("coding_permission_denied");
+          result = await options.coding.call(request.payload.chatRequestId, request.payload.command, request.payload.toolCallId, request.payload.childRunId);
           options.coding.assertActive(request.payload.chatRequestId);
         } catch (error) {
           const reason = error instanceof Error ? error.message : "";
           const code = reason === "coding_permission_denied" ? "permission_denied"
             : reason === "execution_version_conflict" || reason === "execution_read_required" ? "version_conflict"
             : reason === "execution_not_authorized" ? "execution_unavailable"
-            : reason === "execution_outcome_unconfirmed" || reason === "execution_reconcile_required" || reason === "execution_receipt_failed" ? "execution_unknown"
+            : reason === "execution_outcome_unconfirmed" || reason === "execution_reconcile_required" || reason === "execution_receipt_failed" || reason === 'execution_stop_unconfirmed' ? "execution_unknown"
+            : reason === 'execution_runtime_busy' ? 'execution_busy'
+            : reason === 'execution_operation_conflict' || reason === 'execution_invalid_operation' ? 'invalid_input'
+            : reason === 'execution_environment_unavailable' || reason === 'execution_child_unavailable' ? 'execution_unavailable'
             : reason === "execution_command_budget_exhausted" || reason === "execution_operation_budget_exhausted" ? "budget_exceeded"
-            : /^execution_(?:operation_limit|command_limit|file_limit|import_limit|workspace_limit|deadline)$/.test(reason) ? "execution_limit"
+            : /^execution_(?:operation_limit|command_limit|file_limit|import_limit|workspace_limit|deadline|deadline_exceeded)$/.test(reason) ? "execution_limit"
             : reason === "execution_binary_file" ? "unsupported_content_type"
-            : reason === "execution_invalid_path" || reason === "execution_invalid_search" || reason === "execution_unsafe_workspace_entry" ? "invalid_input"
+            : reason === "execution_invalid_cursor" || reason === "execution_invalid_path" || reason === "execution_invalid_search" || reason === "execution_unsafe_workspace_entry" ? "invalid_input"
             : reason === "execution_session_closed" || reason === "execution_scope_closed" || reason === "workspace_scope_revoked" ? "scope_closed"
-            : reason === "workspace_snapshot_changed" || reason === "workspace_source_changed" ? "file_changed"
+            : reason === "execution_file_changed" || reason === "workspace_snapshot_changed" || reason === "workspace_source_changed" ? "file_changed"
             : reason === "execution_file_not_found" || reason === "workspace_file_not_found" || reason === "workspace_directory_not_found" ? "file_not_found"
             : reason === "workspace_read_limit" ? "response_too_large"
             : reason === "workspace_binary_file" ? "unsupported_content_type"

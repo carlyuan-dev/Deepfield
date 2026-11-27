@@ -57,6 +57,19 @@ function makeClient(): {
 }
 
 describe("host client", () => {
+  it('waits through baseline preparation while keeping existing RPC windows for working and file access', async () => {
+    const windows: number[] = [];
+    const client = new HostClient({ postMessage: () => {}, timeoutMs: 1000, timer: ms => { windows.push(ms); return makeTimer().timer(ms); } });
+    const work = [
+      client.request('coding.call', { command: { operation: 'exec', workspace: 'baseline', command: 'check', timeoutSeconds: 30 } }),
+      client.request('coding.call', { command: { operation: 'exec', workspace: 'working', command: 'check', timeoutSeconds: 30 } }),
+      client.request('coding.call', { command: { operation: 'read', path: 'file' } }),
+      client.request('coding.prepare', {}),
+    ];
+    for (const request of work) request.catch(() => {});
+    expect(windows).toEqual([20 * 60_000, 60_000, 60_000, 150_000]);
+    client.dispose(); await Promise.allSettled(work);
+  });
   it("pairs concurrent requests with replies by host request id and method", async () => {
     const { client, posted, deliver } = makeClient();
     const first = client.request("audit.start", { executionId: "a" });

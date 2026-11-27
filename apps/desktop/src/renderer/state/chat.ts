@@ -321,6 +321,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         case "failed":
           draft = {
             ...draft,
+            ...(event.outcomeText === undefined ? {} : { content: event.outcomeText }),
             status: "failed",
             cancelled: event.code === "cancelled",
             toolActivities: draft.toolActivities.map((activity) =>

@@ -1,3 +1,4 @@
+import type { WorkspaceBudget } from './workspace-content-store.js';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -11,6 +12,7 @@ interface ReceiveOptions {
   read: (index: number) => AsyncIterable<Uint8Array>;
   limits?: { files: number; bytes: number; entries?: number; fileBytes?: number };
   signal?: AbortSignal;
+  budget?: WorkspaceBudget;
 }
 
 function parseManifest(value: unknown, limits: { files: number; bytes: number; entries?: number; fileBytes?: number }): ArtifactFile[] {
@@ -73,12 +75,16 @@ export async function receiveArtifact(options: ReceiveOptions): Promise<{ storag
   if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('artifact_storage');
   // macOS /var and /tmp are system aliases; pin the host-owned canonical root.
   const storage = await realpath(selected);
-  const storagePath = await mkdtemp(join(storage, 'receiving-'));
+  function mutate<T>(work: () => Promise<T>): Promise<T> { return options.budget ? options.budget.mutate(work) : work(); }
+  const release = await options.budget?.reserve(files.reduce((sum, row) => sum + row.bytes, 0));
+  let storagePath: string | undefined;
   try {
+    storagePath = await mutate(() => mkdtemp(join(storage, 'receiving-')));
     for (let index = 0; index < files.length; index++) {
       options.signal?.throwIfAborted();
       const file = files[index]!;
-      const handle = await open(join(storagePath, file.object), 'wx', 0o600);
+      const target = join(storagePath, file.object);
+      const handle = await mutate(() => open(target, 'wx', 0o600));
       try {
         let received = 0;
         const hash = createHash('sha256');
@@ -99,8 +105,8 @@ export async function receiveArtifact(options: ReceiveOptions): Promise<{ storag
     options.signal?.throwIfAborted();
     return { storagePath, files };
   } catch (error) {
-    try { await rm(storagePath, { recursive: true, force: true }); }
+    try { const path = storagePath; if (path) await mutate(() => rm(path, { recursive: true, force: true })); }
     catch (cleanup) { throw new AggregateError([error, cleanup], 'artifact_receive_and_cleanup_failed'); }
     throw error;
-  }
+  } finally { release?.(); }
 }

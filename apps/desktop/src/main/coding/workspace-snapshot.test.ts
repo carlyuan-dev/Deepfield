@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, writeFile, symlink, link, stat, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readlink, lstat, writeFile, symlink, link, stat, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
@@ -88,10 +88,12 @@ test('copies large and empty files without corrupting chunk boundaries', async (
   expect(await readFile(join(snapshot.copyPath, 'empty.txt'), 'utf8')).toBe('');
 });
 
-test('file count limit includes directories and never changes the original', async () => {
+test('file count and directory entries are separate and rejected imports never change the original', async () => {
   const { source, storage } = await fixture();
   await mkdir(join(source, 'first'));
   await mkdir(join(source, 'second'));
+  await writeFile(join(source, 'first/a'), 'a');
+  await writeFile(join(source, 'second/b'), 'b');
   await expect(prepareWorkspaceSnapshot({ forbiddenRoots: [], source, storage, limits: { files: 1, bytes: 100 } })).rejects.toThrow('capacity');
   expect(await readdir(source)).toEqual(['first', 'second']);
   expect(await readdir(storage)).toEqual([]);
@@ -169,4 +171,26 @@ test('imports reviewed certificate bundles with comments but never source aliase
   const changed = await prepareWorkspaceSnapshot({ source, storage, forbiddenRoots: [], publicResourceGrants: [grant] });
   expect(changed.files).toEqual([]);
   expect(changed.omitted).toContainEqual({ path: grant.path, reason: 'protected' });
+});
+
+
+test('preserves internal file and directory links without duplicating targets or following excluded paths', async () => {
+  const { source, storage } = await fixture();
+  await mkdir(join(source, 'real')); await mkdir(join(source, 'docs'));
+  await writeFile(join(source, 'real/file'), 'baseline');
+  await writeFile(join(source, '.env'), 'secret');
+  await symlink('../real/file', join(source, 'docs/alias'));
+  await symlink('real', join(source, 'dir-alias'));
+  await symlink('dir-alias/file', join(source, 'chain'));
+  await symlink('.env', join(source, 'secret-alias'));
+  await symlink('missing/../real/file', join(source, 'missing-hop'));
+  await symlink('loop', join(source, 'loop'));
+  const snapshot = await prepareWorkspaceSnapshot({ source, storage, forbiddenRoots: [] });
+  expect(snapshot.files.map(row => row.path)).toEqual(['real/file']);
+  for (const [path, target] of [['docs/alias', '../real/file'], ['dir-alias', 'real'], ['chain', 'dir-alias/file']]) {
+    expect((await lstat(join(snapshot.copyPath, path!))).isSymbolicLink()).toBe(true);
+    expect(await readlink(join(snapshot.copyPath, path!))).toBe(target);
+  }
+  expect(await readFile(join(snapshot.copyPath, 'chain'), 'utf8')).toBe('baseline');
+  for (const path of ['secret-alias', 'missing-hop', 'loop']) expect(snapshot.omitted).toContainEqual({ path, reason: 'symbolic_link' });
 });

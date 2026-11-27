@@ -13,6 +13,26 @@ function fixture(overrides: Partial<ExecutionSessionPort> = {}, failStore = fals
   });
   return { task, receipts, counts: () => ({ writes, runs, cancelled, closes }) };
 }
+it.each(['committed', 'rolled_back'] as const)('persists %s integration and does not repeat a duplicate operation', async outcome => {
+  let applied = 0;
+  const result = outcome === 'committed'
+    ? { outcome, revision: 2, digest: 'next' }
+    : { outcome, revision: 1, digest: 'previous', error: 'integration_failed' as const };
+  const x = fixture({ integrate: async () => { applied++; return result; } });
+  const input = { kind: 'integrate' as const, checkpointId: 'host-owned-tree', expectedRevision: 1, expectedDigest: 'previous' };
+  expect(await x.task.mutate('merge', input)).toEqual(result);
+  expect(await x.task.mutate('merge', input)).toEqual(result);
+  expect(applied).toBe(1);
+  expect(x.receipts.get('merge')).toMatchObject({ state: 'completed', result });
+  expect(await x.task.read('a')).toMatchObject({ text: 'old' });
+});
+it('unconfirmed integration closes the scope and never publishes a candidate', async () => {
+  const x = fixture({ integrate: async () => { throw new Error('rollback unconfirmed'); } });
+  await expect(x.task.mutate('merge', { kind: 'integrate', checkpointId: 'tree', expectedRevision: 1, expectedDigest: 'previous' })).rejects.toThrow('execution_outcome_unconfirmed');
+  expect(x.receipts.get('merge')?.state).toBe('unknown');
+  await expect(x.task.read('a')).rejects.toThrow('execution_scope_closed');
+  expect(await x.task.close()).toEqual({ stop: 'stopped' });
+});
 it('persists results, returns duplicate operation facts without repeating side effects, and retains nonzero command output', async () => {
   const x = fixture(), input = { kind: 'write' as const, path: 'a', text: 'new', expectedVersion: 'old' };
   await x.task.mutate('write-1', input); await x.task.mutate('write-1', input);
@@ -63,4 +83,15 @@ it('keeps a proven version rejection recoverable without replaying that operatio
   expect(await x.task.read('a')).toMatchObject({ text: 'old' });
   expect(await x.task.mutate('corrected-write', { ...stale, text: 'correct' })).toEqual({ version: 'correct' });
   expect(await x.task.close()).toMatchObject({ artifactId: 'frozen' });
+});
+
+
+it('optional paging ports retain task serialization and revoke completed reads after cancellation', async () => {
+  let entered!: () => void, finish!: () => void;
+  const running = new Promise<void>(resolve => { entered = resolve; });
+  const value = { kind: 'text' as const, path: 'a', version: 'hash', bytes: 1, text: 'a', startByte: 0, endByte: 1, startLine: 1, endLine: 1, fragment: false, eof: true };
+  const x = fixture({ readPage: async () => { entered(); await new Promise<void>(resolve => { finish = resolve; }); return value; }, cancel: async () => { finish(); return { stop: 'stopped' }; } });
+  const pending = x.task.readPage('a'); await running; await x.task.cancel();
+  await expect(pending).rejects.toThrow('execution_scope_closed');
+  await expect(fixture().task.readPage('a')).rejects.toThrow('execution_read_page_unsupported');
 });

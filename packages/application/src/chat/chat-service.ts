@@ -537,8 +537,14 @@ export class ChatService {
     return displayed.map((message, index) => {
       if (message.role !== "assistant" || message.requestId === undefined) return message;
       const associated = byRequest.get(message.requestId) ?? [];
-      const progressNotes = (sessions.get(message.requestId)?.messages ?? []).flatMap(entry => {
+      const session = sessions.get(message.requestId);
+      const transcript = session?.messages ?? [];
+      const rejectedFinalIndex = session?.failed && session.outcomeText !== undefined ? transcript.findLastIndex(entry => entry.role === "assistant") : -1;
+      const progressNotes = transcript.flatMap((entry, entryIndex) => {
         if (entry.role !== "assistant") return [];
+        // Keep useful progress/tool history, but not the final model claim
+        // rejected by the trusted Coding publication boundary.
+        if (entryIndex === rejectedFinalIndex && !entry.content.some(part => part.type === "toolCall")) return [];
         const text = entry.content.flatMap(part => part.type === "text" ? [part.text] : []).join("").trim();
         return text && text !== message.content.trim() ? [text] : [];
       });
@@ -726,7 +732,10 @@ export class ChatService {
         }
         if (event.type === "failed") {
           this.options.onTaskStopped?.(conversationId);
-          this.repositories.chatSessions.fail(conversationId, request.requestId, event.code, event.failureDiagnostic);
+          this.repositories.runInTransaction(() => {
+            if (event.outcomeText !== undefined) this.repositories.messages.append(conversationId, "assistant", event.outcomeText, request.requestId);
+            this.repositories.chatSessions.fail(conversationId, request.requestId, event.code, event.failureDiagnostic, event.outcomeText);
+          });
           safeEmit(event);
           settled = true;
           return;

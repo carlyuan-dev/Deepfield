@@ -1,14 +1,18 @@
+import type { WorkspaceDeliveryReceipt } from './workspace-delivery.js';
+import type { WorkspaceBudget, WorkspaceReference } from './workspace-content-store.js';
+import type { WorkspaceCheckpoint } from './workspace-checkpoint.js';
 import { constants } from 'node:fs';
 import { chmod, open, rename, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { receiveArtifact } from './receive-artifact.js';
 import { EXECUTION_MAX_BYTES, EXECUTION_MAX_ENTRIES, EXECUTION_MAX_EXPORT_FRAME, EXECUTION_MAX_FILE, EXECUTION_MAX_FILES } from './limits.js';
+import { WORKSPACE_MANIFEST_BYTES } from './workspace-transfer.js';
 
 type Identity = { runId: string; generation: string };
 type Frame = Record<string, unknown>;
 export interface CommandResult { index: number; exitCode: number; timedOut: boolean; output: string; truncated: boolean }
-type Received = Awaited<ReturnType<typeof receiveArtifact>> & Identity & { commands: CommandResult[] };
+type Received = Awaited<ReturnType<typeof receiveArtifact>> & Identity & { commands: CommandResult[]; workspace?: WorkspaceCheckpoint; delivery?: WorkspaceDeliveryReceipt; contentReference?: WorkspaceReference };
 export type StopEvidence = Identity & { state: 'stopped' | 'unknown' };
 // Covers 1000 manifest paths, including JSON control-character escaping.
 const MAX_FRAME = EXECUTION_MAX_EXPORT_FRAME;
@@ -25,7 +29,7 @@ async function* decode(stream: AsyncIterable<Uint8Array>): AsyncGenerator<Frame>
       if (pending.length + next - offset > MAX_FRAME) throw new Error('guest_frame_limit');
       pending = Buffer.concat([pending, chunk.subarray(offset, next)]);
       if (end < 0) break;
-      if (++count > 4096) throw new Error('guest_frame_count');
+      if (++count > 4 * EXECUTION_MAX_FILES + Math.ceil(EXECUTION_MAX_BYTES / 65536) + 32) throw new Error('guest_frame_count');
       const text = new TextDecoder('utf-8', { fatal: true }).decode(pending);
       pending = Buffer.alloc(0);
       const value: unknown = JSON.parse(text);
@@ -40,8 +44,9 @@ async function* decode(stream: AsyncIterable<Uint8Array>): AsyncGenerator<Frame>
 /** Prototype protocol adapter. Transport owner supplies deadlines and terminates
  * its VM on any rejection. No guest frame can serve as host stop evidence. */
 export async function receiveGuestExport(options: Identity & {
-  storage: string; stream: AsyncIterable<Uint8Array>; signal?: AbortSignal; onReady?: () => void;
+  storage: string; stream: AsyncIterable<Uint8Array>; signal?: AbortSignal; onReady?: () => void; budget?: WorkspaceBudget;
 }): Promise<Received> {
+  function mutate<T>(work: () => Promise<T>): Promise<T> { return options.budget ? options.budget.mutate(work) : work(); }
   const iterator = decode(options.stream)[Symbol.asyncIterator]();
   const next = async () => {
     options.signal?.throwIfAborted();
@@ -67,10 +72,35 @@ export async function receiveGuestExport(options: Identity & {
     }
     if (frame.kind !== 'quiescent') throw new Error('guest_quiescence_missing');
     const manifest = await next();
-    if (manifest.kind !== 'manifest') throw new Error('guest_protocol_order');
+    let files = manifest.files;
+    if (manifest.kind === 'manifestBegin') {
+      if (manifest.protocol !== 2 || typeof manifest.count !== 'number' || !Number.isSafeInteger(manifest.count) || manifest.count < 0 || manifest.count > EXECUTION_MAX_FILES ||
+        typeof manifest.totalBytes !== 'number' || !Number.isSafeInteger(manifest.totalBytes) || manifest.totalBytes < 0 || manifest.totalBytes > EXECUTION_MAX_BYTES ||
+        typeof manifest.manifestBytes !== 'number' || !Number.isSafeInteger(manifest.manifestBytes) || manifest.manifestBytes < 2 || manifest.manifestBytes > WORKSPACE_MANIFEST_BYTES) throw new Error('guest_manifest_limit');
+      const rows: Record<string, unknown>[] = []; let size = 2; let bytes = 0;
+      for (;;) {
+        const page = await next();
+        if (page.kind === 'manifestEnd') break;
+        if (page.kind !== 'manifestPage' || page.offset !== rows.length || !Array.isArray(page.files) || !page.files.length || page.files.length > 256 || rows.length + page.files.length > manifest.count) throw new Error('guest_manifest_order');
+        const length = Buffer.byteLength(JSON.stringify(page.files));
+        if (length > 512 * 1024) throw new Error('guest_manifest_limit');
+        size += length - 2 + (rows.length ? 1 : 0);
+        if (size > manifest.manifestBytes) throw new Error('guest_manifest_limit');
+        for (const row of page.files) {
+          if (!row || typeof row !== 'object' || !Number.isSafeInteger(row.bytes) || row.bytes < 0) throw new Error('guest_manifest_entry');
+          bytes += row.bytes;
+          if (bytes > manifest.totalBytes) throw new Error('guest_manifest_limit');
+          rows.push(row);
+        }
+      }
+      if (rows.length !== manifest.count || size !== manifest.manifestBytes || bytes !== manifest.totalBytes) throw new Error('guest_manifest_incomplete');
+      files = rows;
+    } else if (manifest.kind !== 'manifest') throw new Error('guest_protocol_order');
     received = await receiveArtifact({
-      storage: options.storage, manifest: manifest.files,
-      limits: { files: EXECUTION_MAX_FILES, bytes: EXECUTION_MAX_BYTES, entries: EXECUTION_MAX_ENTRIES, fileBytes: EXECUTION_MAX_FILE },
+      storage: options.storage, manifest: files, ...(options.budget ? { budget: options.budget } : {}),
+      limits: manifest.kind === 'manifestBegin'
+        ? { files: EXECUTION_MAX_FILES, bytes: EXECUTION_MAX_BYTES, entries: EXECUTION_MAX_ENTRIES, fileBytes: EXECUTION_MAX_FILE }
+        : { files: 1000, bytes: 8 * 1024 * 1024, entries: 8192, fileBytes: 1024 * 1024 },
       ...(options.signal ? { signal: options.signal } : {}),
       read: async function* (index) {
         while (true) {
@@ -91,7 +121,7 @@ export async function receiveGuestExport(options: Identity & {
     return { ...received, runId: options.runId, generation: options.generation, commands: results };
   } catch (error) {
     if (received) {
-      try { await rm(received.storagePath, { recursive: true, force: true }); }
+      try { const path = received.storagePath; await mutate(() => rm(path, { recursive: true, force: true })); }
       catch (cleanup) { throw new AggregateError([error, cleanup], 'guest_receive_cleanup_failed'); }
     }
     throw error;
@@ -100,7 +130,8 @@ export async function receiveGuestExport(options: Identity & {
 
 /** stop comes only from the trusted VM owner, never a model/guest message.
  * Unknown stop or failed verification leaves the receiving area for recovery. */
-export async function freezeGuestExport(received: Received, stop: () => Promise<StopEvidence>): Promise<Received> {
+export async function freezeGuestExport(received: Received, stop: () => Promise<StopEvidence>, budget?: WorkspaceBudget): Promise<Received> {
+  function mutate<T>(work: () => Promise<T>): Promise<T> { return budget ? budget.mutate(work) : work(); }
   const evidence = await stop();
   if (evidence.state !== 'stopped' || evidence.runId !== received.runId || evidence.generation !== received.generation) {
     throw new Error('execution_stop_unconfirmed');
@@ -126,13 +157,23 @@ export async function freezeGuestExport(received: Received, stop: () => Promise<
       await handle.chmod(0o400);
     } finally { await handle.close(); }
   }
-  const manifest = await open(join(received.storagePath, 'manifest.json'), 'wx', 0o400);
+  if (received.delivery && (!received.workspace || received.delivery.runId !== received.runId || received.delivery.generation !== received.generation || received.delivery.projectionDigest !== received.workspace.digest || received.delivery.revision !== received.workspace.revision)) throw new Error('execution_delivery_invalid');
+  const metadata = JSON.stringify({ version: received.workspace ? 2 : 1, runId: received.runId, generation: received.generation, files: received.files, commands: received.commands, ...(received.workspace ? { workspace: received.workspace, contentReference: received.contentReference, ...(received.delivery ? { delivery: received.delivery } : {}) } : {}) });
+  const release = await budget?.reserve(Buffer.byteLength(metadata));
+  let manifest: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    await manifest.writeFile(JSON.stringify({ version: 1, runId: received.runId, generation: received.generation, files: received.files, commands: received.commands }));
+    manifest = await mutate(() => open(join(received.storagePath, 'manifest.json'), 'wx', 0o400));
+    await manifest.writeFile(metadata);
     await manifest.sync();
-  } finally { await manifest.close(); }
+  } finally { await manifest?.close(); release?.(); }
+  const directory = await open(received.storagePath, 'r');
+  try { await directory.sync(); } finally { await directory.close(); }
   const destination = join(dirname(received.storagePath), `candidate-${randomUUID()}`);
-  await chmod(received.storagePath, 0o500);
-  await rename(received.storagePath, destination);
+  await mutate(async () => {
+    await chmod(received.storagePath, 0o500);
+    await rename(received.storagePath, destination);
+    const parent = await open(dirname(destination), 'r');
+    try { await parent.sync(); } finally { await parent.close(); }
+  });
   return { ...received, storagePath: destination };
 }

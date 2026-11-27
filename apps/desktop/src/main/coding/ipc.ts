@@ -6,6 +6,13 @@ import type { CodingEnvironment } from '@deepfield/contracts';
 import type { CodingWorkspaceHost } from './workspace-host.js';
 
 export function registerCodingIpc(ipc: IpcMainLike, host: () => CodingWorkspaceHost | undefined, pick: () => Promise<string | undefined>, prepareApply?: (conversationId:string,taskId:string,revision:string)=>Promise<void>, environment?: () => { getStatus(): CodingEnvironment; repair(): Promise<unknown> } | undefined) {
+  ipc.handle(CODING_CHANNELS.changePage, (_event, ...args) => appResult(async () => {
+    const schema = Type.Tuple([Type.String({ minLength: 1, maxLength: 200 }), Type.String({ minLength: 1, maxLength: 200 }), Type.String({ pattern: '^[a-f0-9]{64}$' }),
+      Type.String({ minLength: 1, maxLength: 4096 }), Type.Union([Type.Literal('before'), Type.Literal('after')]), Type.Integer({ minimum: 0, maximum: 64 * 1024 * 1024 })]);
+    if (!Value.Check(schema, args)) throw new AppError('INPUT.INVALID');
+    const current = host(); if (!current) throw new AppError('INTERNAL.UNKNOWN');
+    return current.changePage(...args);
+  }));
   for (const action of ['environment', 'repairEnvironment'] as const) {
     ipc.handle(CODING_CHANNELS[action], (_event, ...args) => appResult(async () => {
       if (args.length) throw new AppError('INPUT.INVALID');

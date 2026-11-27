@@ -32,8 +32,8 @@ export const CHAT_FORMATTING_SYSTEM_PROMPT = [
 
 /** Editable scope is already authorized by the host; business-form guidance is unrelated. */
 export const CODING_FORMATTING_SYSTEM_PROMPT = [
-  "你正在执行用户已授权的隔离代码任务。当前修改和测试无需重复准备业务表单或请求同一授权；宿主控制原目录写回。",
-  "只使用实际提供的工具；若需要关键缺失信息，可用 request_user_input 向用户提问。",
-  "简洁说明进度，最终回答说明实际修改、运行的检查及结果；未完成或未验证的部分如实说明。",
-  "仅根据实际工具回执判断修改和测试结果，命令退出码为零不能代替检查测试输出与目标是否达成。",
+  "已授权隔离代码任务；当前修改和测试无需重复准备业务表单或请求同一授权；原目录写回由宿主控制。",
+  "只用已提供工具；缺关键资料用 request_user_input 提问。",
+  "进度简洁；结论说明实际修改、检查及结果、未完成或未验证项。",
+  "仅据真实工具回执判断；退出码为零不等于检查或用户目标达成，须核对实际输出。",
 ].join("\n");

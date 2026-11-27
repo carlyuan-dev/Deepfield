@@ -165,12 +165,13 @@ test('local Coding import and directory failures release the environment before 
   const f = await fixture();
   const source = join(f.root, 'source'), snapshots = join(f.root, 'snapshots');
   await mkdir(source); await mkdir(snapshots);
-  await writeFile(join(source, 'large.txt'), 'a'.repeat(1024 * 1024 + 1));
+  await writeFile(join(source, 'large.txt'), 'source');
   const snapshot = await prepareWorkspaceSnapshot({ source, storage: snapshots, forbiddenRoots: [] });
+  snapshot.files[0]!.bytes = 64 * 1024 * 1024 + 1;
   const signal = new AbortController().signal;
   await expect(withRuntimeLease(await f.manager.acquire(), runtime => openCodingExecution({
     snapshot, runtime: { ...runtime, storage: join(f.root, 'runs') }, signal,
-  }))).rejects.toMatchObject({ message: 'execution_import_limit', receipt: { stop: 'stopped', started: false } });
+  }))).rejects.toMatchObject({ message: 'execution_checkpoint_invalid', receipt: { stop: 'stopped', started: false } });
   await writeFile(join(source, 'large.txt'), 'small source');
   const small = await prepareWorkspaceSnapshot({ source, storage: snapshots, forbiddenRoots: [] });
   const invalidStorage = join(f.root, 'not-a-directory');
@@ -202,10 +203,50 @@ test('a started helper without trusted stop evidence still blocks a subsequent t
   const snapshot = await prepareWorkspaceSnapshot({ source, storage: snapshots, forbiddenRoots: [] });
   // The preparation fixture rejects Run and exits without a hostStop receipt.
   // It is a real child process, so preflight evidence must never cover this case.
-  await expect(withRuntimeLease(await f.manager.acquire(), runtime => openCodingExecution({
+  const failure = await withRuntimeLease(await f.manager.acquire(), runtime => openCodingExecution({
     snapshot, runtime: { ...runtime, storage: join(f.root, 'runs') }, signal: new AbortController().signal,
-  }))).rejects.toMatchObject({ receipt: { stop: 'unknown' } });
-  const [run] = await readdir(join(f.root, 'runs'));
-  expect(JSON.parse(await readFile(join(f.root, 'runs', run!, 'receipt.json'), 'utf8'))).toMatchObject({ startupPhase: 'unpacking', stop: 'unknown' });
+  })).catch(error => error);
+  expect(failure).toMatchObject({ receipt: { stop: 'unknown' } });
+  expect(JSON.parse(await readFile(join(failure.receipt.storagePath, 'receipt.json'), 'utf8'))).toMatchObject({ startupPhase: 'unpacking', stop: 'unknown' });
   await expect(f.manager.acquire()).rejects.toMatchObject({ code: 'execution_runtime_blocked' });
+});
+
+test('an active parent can lease an isolated child while unrelated tasks and excess children are refused', async () => {
+  const f = await fixture();
+  const parent = await f.manager.acquire();
+  const child = await f.manager.acquireChild(parent);
+  expect(parent.runtime.slotId).not.toBe(child.runtime.slotId);
+  const second = await f.manager.acquireChild(parent);
+  expect(new Set([parent.runtime.slotId, child.runtime.slotId, second.runtime.slotId]).size).toBe(3);
+  expect(f.manager.getStatus().activeTasks).toBe(3);
+  await expect(f.manager.acquireChild(parent)).rejects.toMatchObject({ code: 'execution_runtime_busy' });
+  await expect(f.manager.acquire()).rejects.toMatchObject({ code: 'execution_runtime_busy' });
+  await expect(f.manager.repair()).rejects.toMatchObject({ code: 'execution_runtime_busy' });
+  child.release('stopped');
+  const replacement = await f.manager.acquireChild(parent);
+  expect(f.manager.getStatus().activeTasks).toBe(3);
+  replacement.release('stopped'); second.release('stopped'); parent.release('stopped');
+  await expect(f.manager.acquireChild(parent)).rejects.toMatchObject({ code: 'execution_scope_closed' });
+  const next = await f.manager.acquire(); next.release('stopped');
+});
+
+test('root ownership remains reserved until all children stop and unknown child stop cannot free capacity', async () => {
+  const f = await fixture();
+  const parent = await f.manager.acquire();
+  const child = await f.manager.acquireChild(parent);
+  parent.release('stopped');
+  await expect(f.manager.acquire()).rejects.toMatchObject({ code: 'execution_runtime_busy' });
+  await expect(f.manager.acquireChild(parent)).rejects.toMatchObject({ code: 'execution_scope_closed' });
+  child.release('unknown'); child.release('stopped');
+  expect(f.manager.getStatus()).toMatchObject({ state: 'blocked', activeTasks: 1 });
+  await expect(f.manager.repair()).rejects.toMatchObject({ code: 'execution_runtime_blocked' });
+  await expect(f.manager.acquire()).rejects.toMatchObject({ code: 'execution_runtime_blocked' });
+});
+
+test('a sibling becoming unknown during reservation prevents a new child from starting', async () => {
+  const f = await fixture(), parent = await f.manager.acquire(), first = await f.manager.acquireChild(parent);
+  const pending = f.manager.acquireChild(parent);
+  first.release('unknown');
+  await expect(pending).rejects.toMatchObject({ code: 'execution_runtime_blocked' });
+  expect(f.manager.getStatus()).toMatchObject({ state: 'blocked', activeTasks: 2 });
 });

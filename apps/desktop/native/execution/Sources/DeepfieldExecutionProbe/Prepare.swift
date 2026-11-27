@@ -58,7 +58,7 @@ struct Prepare: AsyncParsableCommand {
         _ = try checkedBlob(root, descriptor: config)
         for layer in layers { _ = try checkedBlob(root, descriptor: layer) }
     }
-    private func verifyInstalled(_ target: URL) throws {
+    func verifyInstalled(_ target: URL) throws {
         let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
         guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw ValidationError("runtime root is not a directory") }
         // Containerization 0.54 keeps task files in containers/ and initfs.ext4.
@@ -67,7 +67,7 @@ struct Prepare: AsyncParsableCommand {
         let state = try object(target.appendingPathComponent("state.json"), maxBytes: 64 * 1024)
         let content = target.appendingPathComponent("content")
         for (reference, expected) in [
-            ("deepfield.local/coding:runtime-2", "sha256:2be3efe0de144489e9e1837c363e1015aca05d9a7b8bffbedc9c6a0be4aebdb9"),
+            ("deepfield.local/coding:runtime-3", "sha256:c8feed4347872ed2ce160057990e6d6448a6c64f0f46b6a4f755e0eafa39174a"),
             ("ghcr.io/apple/containerization/vminit:0.54.0", "sha256:9a96afedb91d48be2b089c97664045acd8832fbe6ccac336876fa93ff58cd7fe"),
         ] {
             guard let descriptor = state[reference] as? [String: Any] else { throw ValidationError("runtime image reference missing: \(reference)") }
@@ -101,7 +101,7 @@ struct Prepare: AsyncParsableCommand {
             guard digest == "67bac9f416af4cdc9b151e4ba4962d6515e0ad7acc53816761cf964aa6af6ea0" else { throw ValidationError("kernel digest mismatch") }
         }
         if let supervisor {
-            let data = try boundedFile(supervisor, limit: 64 * 1024)
+            let data = try boundedFile(supervisor, limit: 128 * 1024)
             guard String(data: data, encoding: .utf8) != nil else { throw ValidationError("invalid supervisor encoding") }
         }
         if validateOnly {
@@ -123,7 +123,7 @@ struct Prepare: AsyncParsableCommand {
         let bundle = URL(fileURLWithPath: componentBundle)
         let runtime = bundle.appendingPathComponent("runtime")
         let initImage = bundle.appendingPathComponent("init")
-        try verify(runtime, expected: "sha256:2be3efe0de144489e9e1837c363e1015aca05d9a7b8bffbedc9c6a0be4aebdb9")
+        try verify(runtime, expected: "sha256:c8feed4347872ed2ce160057990e6d6448a6c64f0f46b6a4f755e0eafa39174a")
         try verify(initImage, expected: "sha256:9a96afedb91d48be2b089c97664045acd8832fbe6ccac336876fa93ff58cd7fe")
         // Every mutating process holds the same exclusive lock, including Run.
         for entry in try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {

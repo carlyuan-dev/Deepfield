@@ -1,4 +1,4 @@
-import { Agent, type AgentEvent, type AgentMessage, type AgentOptions, type StreamFn } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { LlmRuntimeSnapshot } from "../config/llm.js";
 import type { ModelGatewayError } from "../model/errors.js";
@@ -30,6 +30,9 @@ export interface PiRuntime<Origin = unknown, Phase extends string = string> {
 
 export interface PiRunOptions {
   maxAgentTurns: number;
+  /** Optional fixed host registration ceiling. Initially hidden tools may be
+   * exposed later; a tool withdrawn after exposure can never be restored. */
+  registeredTools?: readonly AgentTool<any>[];
   handoff?: AgentHandoff;
   getModelFailure?: PiSession["getModelFailure"];
   /** Trusted scenario receipt; acceptance still requires a sole, successful tool call. */
@@ -38,7 +41,7 @@ export interface PiRunOptions {
 
 export type PiRunResult = { status: "completed"; text: string } | { status: "handed_off" };
 
-/** One run. Scenario hooks can narrow tools/context and stop earlier, never raise limits. */
+/** One run. Scenario hooks select tools within host registration and stop earlier, never raise limits. */
 export function createPiAgentRun(
   options: AgentOptions,
   limits: PiRunOptions,
@@ -58,12 +61,21 @@ export function createPiAgentRun(
   let runSignal: AbortSignal | undefined;
   const admittedCalls = new Map<string, string>();
   const successfulCalls = new Map<string, string>();
-  // Preserve actual tool objects, so a hook cannot replace an admitted implementation.
-  const admitted = new Map((options.initialState?.tools ?? []).map(tool => [tool.name, tool]));
+  // Preserve the host's actual implementations and order, even if a scenario
+  // supplies replacement objects under registered names.
+  const initialTools = options.initialState?.tools ?? [];
+  const registered = new Map((limits.registeredTools ?? initialTools).map(tool => [tool.name, tool]));
+  if (limits.registeredTools && (registered.size !== limits.registeredTools.length ||
+      new Set(initialTools.map(tool => tool.name)).size !== initialTools.length ||
+      initialTools.some(tool => registered.get(tool.name) !== tool))) throw new Error("agent_tool_registration_conflict");
+  const eligible = new Set(registered.keys());
+  let visible = new Set(initialTools.map(tool => tool.name));
   const narrowTools = (tools: NonNullable<AgentOptions["initialState"]>["tools"]) => {
     const names = new Set((tools ?? []).map(tool => tool.name));
-    for (const name of admitted.keys()) if (finalTurn || !names.has(name)) admitted.delete(name);
-    return [...admitted.values()];
+    for (const name of visible) if (!names.has(name)) eligible.delete(name);
+    if (finalTurn) eligible.clear();
+    visible = new Set([...names].filter(name => eligible.has(name)));
+    return [...registered.values()].filter(tool => visible.has(tool.name));
   };
   const agent = createAgent({
     ...options,
@@ -82,7 +94,7 @@ export function createPiAgentRun(
       if (runSignal?.aborted || signal?.aborted || limits.handoff?.isRequested()) {
         return { ...decision, block: true, reason: decision?.reason ?? "handoff_pending", terminate: true };
       }
-      if (finalTurn || !admitted.has(context.toolCall.name)) {
+      if (finalTurn || !visible.has(context.toolCall.name)) {
         return { block: true, reason: "tool_unavailable", terminate: true };
       }
       if (!decision?.block) admittedCalls.set(context.toolCall.id, context.toolCall.name);

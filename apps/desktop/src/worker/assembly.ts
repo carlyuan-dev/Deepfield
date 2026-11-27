@@ -22,6 +22,7 @@ import { createSnapshotWorkerLoader, type TrustedCapabilityEntry } from "../shar
 import { createCapabilityAgentRuntime } from "./capabilities/agent-runtime.js";
 import { WorkerCapabilityRegistry, type CapabilityWorkerLoader } from "./capabilities/registry.js";
 import { withUsageContext } from "../shared/usage-collection.js";
+import type { ModelGateway } from "../shared/model-gateway.js";
 import { createPiCapabilityTools } from "./tools/pi-capability-tools.js";
 import { createPiFeatureCatalogTool } from "./tools/pi-feature-catalog-tool.js";
 
@@ -37,6 +38,8 @@ export interface UtilityAssemblyDeps {
   hostClient: HostClient;
   /** Injectable Pi runtime for tests; production uses the default. */
   piRuntime?: PiRuntime;
+  /** Shared model gateway for Chat and Compact; defaults to the production gateway. */
+  modelGateway?: ModelGateway;
   /** Skills directory passed from Main; absent in tests and fake mode. */
   skillsDir?: string;
   /** dev/test/opt-in only: register the offline echo_probe tool. */
@@ -76,7 +79,7 @@ export function createUtilityAssembly(deps: UtilityAssemblyDeps): UtilityAssembl
   const agent = selectChatAgent(deps.agentMode, {
     fake: () => createFakeChatAgent(),
     pi: () =>
-      createPiChatAgent(deps.piRuntime, [], skills, {}, toolRuntime, undefined, undefined, "main_agent", undefined,
+      createPiChatAgent(deps.piRuntime, [], skills, {}, toolRuntime, deps.modelGateway, undefined, "main_agent", undefined,
         (request, handoff) => request.context.coding?.editable === true
           ? createPiChatInteractionTools(request, deps.hostClient, handoff).filter(tool => tool.name === "request_user_input")
           : [createPiFeatureCatalogTool(request, toolRuntime, deps.allowDelegation === false ? [] : collaborationFeatureDirectory), ...createPiChatInteractionTools(request, deps.hostClient, handoff), ...createPiCapabilityTools(request, deps.hostClient, handoff), ...createPiMemoryTools(request, deps.hostClient), ...createPiCodingScopeTools(request, deps.hostClient, handoff)],

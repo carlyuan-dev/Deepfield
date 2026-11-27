@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentWorkerEvent } from "@deepfield/contracts";
 import { ChatService, ChatServiceError } from "./chat-service.js";
+import { ContextBuilder } from "./context-builder.js";
 import { openTestDb, type TestDb } from "../testing/application-test-helpers.js";
 import {
   chatEvent,
@@ -18,6 +19,30 @@ afterEach(() => {
 });
 
 describe("chat service persistence guarantees", () => {
+  it.each(["cancelled", "agent_error"])("persists the rejected Coding outcome after %s and restores it without the false final conclusion", async code => {
+    const db = openTestDb(); dbs.push(db);
+    const preamble = { role: "assistant" as const, api: "openai-completions", provider: "test", model: "test", timestamp: 1, stopReason: "stop" as const,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    const outcomeText = "本轮未完成，未发布可应用的修改候选。";
+    const worker = new FakeWorker({ events: request => [
+      { requestId: request.requestId, type: "transcript_checkpoint", messages: [
+        { ...preamble, content: [{ type: "text", text: "正在核对问题。" }] },
+        { ...preamble, content: [{ type: "text", text: "修复完成，验证通过。" }] },
+      ] },
+      { requestId: request.requestId, type: "text_delta", delta: "修复完成，验证通过。" },
+      { requestId: request.requestId, type: "failed", code, message: "original failure", outcomeText },
+    ] });
+    const { service, finished } = makeChatService(db, worker);
+    const conversation = makeConversation(db);
+    await service.send(conversation.id, "修复", "coding-outcome", () => {}); await finished.promise;
+    const restored = new ChatService(db.repos, {} as never, {} as never, {} as never).listMessages(conversation.id).at(-1);
+    expect(restored).toMatchObject({ content: outcomeText, status: "failed", progressNotes: ["正在核对问题。"] });
+    if (code === "cancelled") expect(restored?.cancelled).toBe(true);
+    expect(db.repos.messages.listByConversation(conversation.id).at(-1)?.content).toBe(outcomeText);
+    expect(db.repos.chatSessions.list(conversation.id)[0]).toMatchObject({ completed: false, failed: true, outcomeText });
+    expect(JSON.stringify(db.repos.chatSessions.list(conversation.id)[0]?.messages)).toContain("修复完成");
+    expect(JSON.stringify(new ContextBuilder(db.repos).build(conversation.id))).not.toContain("修复完成");
+  });
   it("restores process notes without duplicating a multi-block final answer", () => {
     const db = openTestDb(); dbs.push(db);
     const conversation = makeConversation(db);

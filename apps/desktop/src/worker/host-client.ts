@@ -108,10 +108,12 @@ export class HostClient {
       return Promise.reject(new HostRpcDisposedError());
     }
     const hostRequestId = randomUUID();
+    const command = method === 'coding.call' && payload && typeof payload === 'object' && 'command' in payload ? payload.command : undefined;
+    const baseline = command && typeof command === 'object' && 'operation' in command && command.operation === 'exec' && 'workspace' in command && command.workspace === 'baseline';
     // Timer + pending are registered BEFORE postMessage so a synchronous reply
     // delivered during post() can never be lost.
     return new Promise((resolve, reject) => {
-      const timer = this.#timer(method === "coding.call" ? Math.max(this.#timeoutMs, 60_000) : method === "coding.prepare" ? Math.max(this.#timeoutMs, 150_000) : method === "capability.call" ? Math.max(this.#timeoutMs, 30_000) : this.#timeoutMs);
+      const timer = this.#timer(method === "coding.call" ? Math.max(this.#timeoutMs, baseline ? 20 * 60_000 : 60_000) : method === "coding.prepare" || method === "coding.child" ? Math.max(this.#timeoutMs, 150_000) : method === "capability.call" ? Math.max(this.#timeoutMs, 30_000) : this.#timeoutMs);
       const pending: PendingRpc = { method, resolve, reject, timer };
       this.#pending.set(hostRequestId, pending);
       timer.promise.then(() => {

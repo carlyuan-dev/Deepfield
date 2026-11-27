@@ -17,6 +17,59 @@ async function running(f: ReturnType<typeof fixture>, count: number) { await vi.
 async function terminal(f: ReturnType<typeof fixture>, taskId: string, status: string) { await vi.waitFor(() => expect(f.coordinator.get(taskId).runs.at(-1)?.status).toBe(status)); }
 
 describe('owner-bound collaboration execution', () => {
+  it('terminal waits ignore progress but retain live subscriptions and wake for one finished run', async () => {
+    const f = fixture();
+    const a = await f.coordinator.spawn(spec, 'a');
+    const b = await f.coordinator.spawn(spec, 'b');
+    await running(f, 2);
+    const progress: string[] = [];
+    f.coordinator.subscribe(event => { if (event.type === 'progress') progress.push(event.summary!); });
+    let settled = false;
+    const waiting = f.coordinator.wait([a.runId,b.runId], 0, 1000, undefined, { wakeOn: 'terminal' }).then(value => { settled = true; return value; });
+    try {
+      await f.pending.get(a.runId)!.controls.progress('reading');
+      await f.pending.get(a.runId)!.controls.progress('read complete');
+      expect(progress).toEqual(['reading','read complete']);
+      expect(settled).toBe(false);
+      f.pending.get(a.runId)!.resolve(result('A'));
+      const finished = await waiting;
+      expect(finished).toMatchObject({ timedOut: false, events: [expect.objectContaining({ runId: a.runId, status: 'completed' })] });
+      expect(finished.runs.find(run => run.runId === a.runId)?.result?.text).toBe('A');
+      expect(finished.runs.find(run => run.runId === b.runId)?.status).toBe('running');
+      // A consumed terminal event must not keep waking a wait for its still-running sibling.
+      const next = await f.coordinator.wait([a.runId,b.runId], finished.cursor, 1, undefined, { wakeOn: 'terminal' });
+      expect(next).toMatchObject({ timedOut: true, events: [] });
+      expect(f.pending.get(b.runId)!.controls.signal.aborted).toBe(false);
+    } finally { await f.coordinator.close(); await waiting; }
+  });
+
+  it('keeps default event waits and interrupts terminal waits without cancelling child work', async () => {
+    const f = fixture(); const a = await f.coordinator.spawn(spec, 'a'); await running(f, 1);
+    const cursor = f.coordinator.snapshot().cursor;
+    const legacy = f.coordinator.wait([a.runId], cursor, 1000);
+    await f.pending.get(a.runId)!.controls.progress('still working');
+    expect((await legacy).events).toEqual([expect.objectContaining({ type: 'progress', summary: 'still working' })]);
+    const signal = new AbortController();
+    const waiting = f.coordinator.wait([a.runId], cursor, 1000, signal.signal, { wakeOn: 'terminal' });
+    const rejected = expect(waiting).rejects.toMatchObject({ code: 'wait_aborted' });
+    signal.abort(); await rejected;
+    expect(f.pending.get(a.runId)!.controls.signal.aborted).toBe(false);
+    await f.coordinator.cancel(a.taskId);
+    expect(await f.coordinator.wait([a.runId], cursor, 1000, undefined, { wakeOn: 'terminal' })).toMatchObject({ timedOut: false, events: [expect.objectContaining({ status: 'cancelled' })] });
+    await f.coordinator.close();
+  });
+
+  it('terminal waits wake with a persisted failure result', async () => {
+    let fail!: (error: Error) => void;
+    const f = fixture({ execute: () => new Promise((_resolve, reject) => { fail = reject; }) });
+    const a = await f.coordinator.spawn(spec, 'a');
+    await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+    const waiting = f.coordinator.wait([a.runId], 0, 1000, undefined, { wakeOn: 'terminal' });
+    fail(new AgentCollaborationError('model_budget_exceeded'));
+    expect(await waiting).toMatchObject({ timedOut: false, events: [expect.objectContaining({ status: 'failed' })], runs: [expect.objectContaining({ status: 'failed', errorCode: 'model_budget_exceeded' })] });
+    await f.coordinator.close();
+  });
+
   it('retains a classified executor limit without exposing arbitrary exception text', async () => {
     for (const error of [new AgentCollaborationError('model_budget_exceeded'), new Error('private details')]) {
       const f = fixture({ execute: async () => { throw error; } });

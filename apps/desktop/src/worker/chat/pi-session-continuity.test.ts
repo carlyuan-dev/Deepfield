@@ -7,7 +7,9 @@ import { createRepositories, migrate, openDatabase } from "../../../../../packag
 import { ContextBuilder } from "@deepfield/application";
 import { createPiChatAgent } from "../agent/pi-chat-agent.js";
 import { assistant, capture, makeRecordingInstalledPiRuntime, request } from "../agent/pi-chat-agent-test-helpers.js";
-import { transcriptMessage } from "./pi-session-transcript.js";
+import { PiModelGateway } from "@deepfield/base/model/runtime";
+import { createUsageCollector } from "@deepfield/base/usage/runtime";
+import { restoreSessionContext, transcriptMessage } from "./pi-session-transcript.js";
 
 describe("persistent Pi Chat transcript", () => {
   it("allowlists native fields without credentials, hidden reasoning or signatures", () => {
@@ -68,4 +70,39 @@ describe("persistent Pi Chat transcript", () => {
       expect(reloaded.chatSessions.list(conversation.id)).toEqual([]);
     } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
   });
+});
+
+it("replays persisted Responses tool calls without server item IDs that require discarded reasoning", async () => {
+  const snapshot = { id: "openai", name: "GPT", provider: "openai" as const, protocol: "openai_compatible" as const, baseUrl: "https://api.openai.com/v1", modelId: "gpt-6-astra", contextWindow: 128000, apiKey: "fixture" };
+  let payload: any;
+  const gateway = new PiModelGateway({ usage: createUsageCollector({ now: () => new Date().toISOString(), createId: () => crypto.randomUUID(), getRecorder: () => undefined }), snapshotIdentity: () => ({}), fetch: async (_input, init) => { payload = JSON.parse(init!.body as string); return new Response("unavailable", { status: 503 }); } });
+  const model = gateway.createModel(snapshot);
+  const native = assistant("", { api: "openai-responses", provider: model.provider, model: model.id, content: [
+    { type: "thinking", thinking: "hidden", thinkingSignature: JSON.stringify({ type: "reasoning", id: "rs_original", encrypted_content: "encrypted-original", summary: [] }) },
+    { type: "toolCall", id: "call_original|fc_original", name: "calculator", arguments: { expression: "6*7" } },
+  ], stopReason: "toolUse" });
+  const result = { role: "toolResult" as const, toolCallId: "call_original|fc_original", toolName: "calculator", content: [{ type: "text" as const, text: "42" }], isError: false, timestamp: 2 };
+  await gateway.createStream(snapshot)(model, { messages: [native, result] }, { apiKey: "fixture" }).result();
+  expect(payload.input).toContainEqual(expect.objectContaining({ type: "reasoning", encrypted_content: "encrypted-original" }));
+  expect(payload.input).toContainEqual(expect.objectContaining({ type: "function_call", id: "fc_original" }));
+  const dir = mkdtempSync(join(tmpdir(), "deepfield-responses-session-"));
+  const dbPath = join(dir, "session.sqlite");
+  let db = openDatabase(dbPath); migrate(db);
+  try {
+    const repos = createRepositories(db); const conversation = repos.conversations.create();
+    repos.messages.append(conversation.id, "user", "calculate", "req");
+    repos.messages.append(conversation.id, "assistant", "42", "req");
+    repos.chatSessions.checkpoint(conversation.id, "req", "disabled", [transcriptMessage(native)!, transcriptMessage(result)!]);
+    repos.chatSessions.complete(conversation.id, "req");
+    db.close(); db = openDatabase(dbPath); migrate(db);
+    const context = new ContextBuilder(createRepositories(db)).build(conversation.id);
+    const restored = restoreSessionContext(context, model);
+    await gateway.createStream(snapshot)(model, { messages: restored.messages }, { apiKey: "fixture" }).result();
+    const call = payload.input.find((item: any) => item.type === "function_call");
+    expect(call).toMatchObject({ call_id: "call_original", name: "calculator" });
+    expect(call).not.toHaveProperty("id");
+    expect(payload.input).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id: "call_original" }));
+    expect(JSON.stringify(payload)).not.toContain("encrypted-original");
+    expect(JSON.stringify(payload)).not.toContain("No result provided");
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });

@@ -8,7 +8,10 @@ import Foundation
 let openBoundary = O_NOFOLLOW_ANY | O_RESOLVE_BENEATH | O_CLOEXEC
 let renameBoundary = UInt32(RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH)
 let atBoundary = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH
-let maxFile = 1024 * 1024
+let legacyFile = 1024 * 1024
+let maxFile = 64 * 1024 * 1024
+let maxChunk = 256 * 1024
+let maxContentFrame = 1024 * 1024
 
 struct Failure: Error { let code: String; init(_ code: String) { self.code = code } }
 func checked(_ result: Int32, _ code: String) throws { if result < 0 { throw Failure(code) } }
@@ -46,35 +49,78 @@ func readAll(_ fd: Int32, limit: Int) throws -> Data {
         if output.count > limit { throw Failure("file_limit") }
     }
 }
-func readFrame(_ fd: Int32, limit: Int) throws -> Data {
-    var output = Data(); var buffer = [UInt8](repeating: 0, count: 65536)
-    while true {
-        let count = Darwin.read(fd, &buffer, min(buffer.count, limit + 1 - output.count))
-        if count < 0 && errno == EINTR { continue }
-        guard count > 0 else { throw Failure("owner_lost") }
-        output.append(contentsOf: buffer.prefix(count))
-        if let newline = output.firstIndex(of: 10) {
-            guard newline == output.endIndex - 1, output.count <= limit else { throw Failure("invalid_request") }
-            output.removeLast(); return output
+final class InputFrames {
+    var pending = Data()
+    func next(_ fd: Int32, limit: Int) throws -> Data {
+        while true {
+            if let newline = pending.firstIndex(of: 10) {
+                let size = pending.distance(from: pending.startIndex, to: newline)
+                guard size + 1 <= limit else { throw Failure("invalid_request") }
+                let frame = Data(pending.prefix(size)); pending.removeFirst(size + 1); return frame
+            }
+            guard pending.count < limit else { throw Failure("invalid_request") }
+            var buffer = [UInt8](repeating: 0, count: min(65536, limit - pending.count))
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw Failure("owner_lost") }
+            pending.append(contentsOf: buffer.prefix(count))
         }
-        guard output.count < limit else { throw Failure("invalid_request") }
     }
 }
-func plainFile(_ info: stat) throws {
+let inputFrames = InputFrames()
+func readFrame(_ fd: Int32, limit: Int) throws -> Data { try inputFrames.next(fd, limit: limit) }
+func plainFile(_ info: stat, limit: Int = maxFile) throws {
     guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-          info.st_size >= 0, info.st_size <= maxFile, info.st_mode & 0o7000 == 0,
+          info.st_size >= 0, info.st_size <= limit, info.st_mode & 0o7000 == 0,
           info.st_flags == 0 else { throw Failure("unsupported_file") }
 }
-func regularBytes(_ fd: Int32) throws -> Data {
+struct TextValidation {
+    var remaining = 0; var lower: UInt8 = 0x80; var upper: UInt8 = 0xbf
+    mutating func append(_ bytes: Data) throws {
+        for byte in bytes {
+            if remaining > 0 {
+                guard byte >= lower && byte <= upper else { throw Failure("unsupported_file") }
+                remaining -= 1; lower = 0x80; upper = 0xbf
+            } else {
+                switch byte {
+                case 1...0x7f: break
+                case 0xc2...0xdf: remaining = 1
+                case 0xe0: remaining = 2; lower = 0xa0
+                case 0xe1...0xec, 0xee...0xef: remaining = 2
+                case 0xed: remaining = 2; upper = 0x9f
+                case 0xf0: remaining = 3; lower = 0x90
+                case 0xf1...0xf3: remaining = 3
+                case 0xf4: remaining = 3; upper = 0x8f
+                default: throw Failure("unsupported_file")
+                }
+            }
+        }
+    }
+    func finish() throws { guard remaining == 0 else { throw Failure("unsupported_file") } }
+}
+struct FileImage { let hash: String; let bytes: Int; let info: stat }
+func streamFile(_ fd: Int32, copyTo: Int32? = nil, text: Bool = false) throws -> FileImage {
     let before = try identity(fd); try plainFile(before)
-    try checked(Int32(lseek(fd, 0, SEEK_SET)), "read_io")
-    let data = try readAll(fd, limit: maxFile)
+    guard lseek(fd, 0, SEEK_SET) == 0 else { throw Failure("read_io") }
+    var hash = SHA256(); var validation = TextValidation(); var total = 0
+    var buffer = [UInt8](repeating: 0, count: 65536)
+    while true {
+        let count = Darwin.read(fd, &buffer, buffer.count)
+        if count < 0 && errno == EINTR { continue }
+        guard count >= 0 else { throw Failure("read_io") }
+        if count == 0 { break }
+        total += count; guard total <= maxFile else { throw Failure("file_limit") }
+        let data = Data(buffer.prefix(count)); hash.update(data: data)
+        if text { try validation.append(data) }
+        if let copyTo { try writeAll(copyTo, data) }
+    }
+    if text { try validation.finish() }
     let after = try identity(fd)
     guard same(before, after), before.st_size == after.st_size,
           before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
           before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
-          data.count == before.st_size else { throw Failure("source_changed") }
-    return data
+          total == before.st_size else { throw Failure("source_changed") }
+    return FileImage(hash: hash.finalize().map { String(format: "%02x", $0) }.joined(), bytes: total, info: before)
 }
 func beneath(_ root: Int32, _ path: String, _ flags: Int32 = O_RDONLY | O_NONBLOCK) throws -> Int32 {
     let fd = openat(root, path, flags | openBoundary)
@@ -85,6 +131,17 @@ func filesystem(_ fd: Int32) throws {
     var info = statfs(); try checked(fstatfs(fd, &info), "unsupported_filesystem")
     let name = withUnsafeBytes(of: &info.f_fstypename) { String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
     guard name == "apfs" else { throw Failure("unsupported_filesystem") }
+}
+
+func privateDirectory(_ path: String) throws -> Int32 {
+    let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    guard fd >= 0 else { throw Failure("unsafe_storage") }
+    do {
+        let info = try identity(fd)
+        guard info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
+              try pathOf(fd) == path else { throw Failure("unsafe_storage") }
+        return fd
+    } catch { close(fd); throw error }
 }
 
 func probe(_ path: String) throws {
@@ -107,21 +164,28 @@ struct Change: Codable {
     let path: String; let kind: String
     let beforeHash: String?; let afterHash: String?
     let beforeBytes: Int; let mode: UInt16; let afterBase64: String?
-    enum CodingKeys: String, CodingKey { case path, kind, beforeHash, afterHash, beforeBytes, mode, afterBase64 }
+    let afterBytes: Int?; let afterMode: UInt16?
+    enum CodingKeys: String, CodingKey { case path, kind, beforeHash, afterHash, beforeBytes, mode, afterBase64, afterBytes, afterMode }
     func encode(to encoder: Encoder) throws {
         var value = encoder.container(keyedBy: CodingKeys.self)
         try value.encode(path, forKey: .path); try value.encode(kind, forKey: .kind)
         try value.encodeIfPresent(beforeHash, forKey: .beforeHash); try value.encodeIfPresent(afterHash, forKey: .afterHash)
         try value.encode(beforeBytes, forKey: .beforeBytes); try value.encode(mode, forKey: .mode)
+        try value.encodeIfPresent(afterBytes, forKey: .afterBytes); try value.encodeIfPresent(afterMode, forKey: .afterMode)
         // A recovery journal contains facts, not a replayable write payload.
     }
 }
 struct Pause: Codable { let phase: String; let index: Int? }
+struct BaselineLink: Decodable { let path: String; let target: String }
 struct Request: Decodable {
     let version: Int; let action: String; let operationId: String
     let fingerprint: String; let revision: String
     let sourcePath: String; let sourceDevice: UInt64; let sourceInode: UInt64
-    let storagePath: String; let changes: [Change]?; let testPause: Pause?
+    let baselineLinks: [BaselineLink]?
+    let storagePath: String; let coordinationPath: String?; let changes: [Change]?; let testPause: Pause?
+}
+struct ContentFrame: Decodable {
+    let kind: String; let index: Int?; let offset: Int?; let data: String?
 }
 struct FileState: Codable {
     let change: Change
@@ -180,27 +244,25 @@ func metadataSupported(_ fd: Int32, replacing: Bool = true) throws {
 }
 
 final class ApplyOwner {
-    let request: Request; let store: Int32; let prefix: String
+    let request: Request; let store: Int32; let control: Int32; let prefix: String
     let ownerPID = getppid()
     var root: Int32 = -1; var rootInfo: stat?
     var journal: Journal?
     init(_ request: Request) throws {
         self.request = request
-        guard request.version == 1, ["apply", "inspect"].contains(request.action),
+        guard [1, 2].contains(request.version), ["apply", "inspect"].contains(request.action),
               request.operationId.count <= 128, !request.operationId.isEmpty,
               request.operationId.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
               hashValid(request.fingerprint), hashValid(request.revision) else { throw Failure("invalid_request") }
-        store = open(request.storagePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard store >= 0 else { throw Failure("unsafe_storage") }
-        let info = try identity(store)
-        guard info.st_uid == geteuid(), info.st_mode & 0o077 == 0,
-              try pathOf(store) == request.storagePath else { close(store); throw Failure("unsafe_storage") }
+        store = try privateDirectory(request.storagePath)
+        do { control = try privateDirectory(request.coordinationPath ?? request.storagePath) }
+        catch { close(store); throw error }
         prefix = "op-" + digest(Data(request.operationId.utf8))
         #if !DEEPFIELD_APPLY_TESTING
-        if request.testPause != nil { close(store); throw Failure("testing_unavailable") }
+        if request.testPause != nil { close(control); close(store); throw Failure("testing_unavailable") }
         #endif
     }
-    deinit { if root >= 0 { close(root) }; close(store) }
+    deinit { if root >= 0 { close(root) }; close(control); close(store) }
     var journalName: String { prefix + ".json" }
     func live() throws { guard getppid() == ownerPID else { throw Failure("owner_lost") } }
     func checkpoint(_ phase: String, _ index: Int? = nil) throws {
@@ -215,8 +277,8 @@ final class ApplyOwner {
         #endif
         try live()
     }
-    func readObject(_ name: String, limit: Int = 8 * 1024 * 1024) throws -> Data? {
-        let fd = openat(store, name, O_RDONLY | O_NONBLOCK | openBoundary)
+    func readObject(_ name: String, limit: Int = 8 * 1024 * 1024, directory: Int32? = nil) throws -> Data? {
+        let fd = openat(directory ?? store, name, O_RDONLY | O_NONBLOCK | openBoundary)
         if fd < 0 { if errno == ENOENT { return nil }; throw Failure("journal_io") }
         defer { close(fd) }
         let info = try identity(fd)
@@ -231,16 +293,21 @@ final class ApplyOwner {
         try sync(store)
     }
     func setActive() throws {
-        if let data = try readObject("active.json"), let active = try JSONSerialization.jsonObject(with: data) as? [String: Any], active["operationId"] as? String != request.operationId { throw Failure("recovery_required") }
+        if let data = try readObject("active.json", directory: control) {
+            guard let active = try JSONSerialization.jsonObject(with: data) as? [String: Any], active["operationId"] as? String == request.operationId,
+                  active["storagePath"] == nil || active["storagePath"] as? String == request.storagePath else { throw Failure("recovery_required") }
+        }
         let name = "active-" + UUID().uuidString
-        try durableObject(store, name, try JSONSerialization.data(withJSONObject: ["operationId":request.operationId]), mode: 0o600)
-        try checked(renameatx_np(store, name, store, "active.json", renameBoundary), "journal_io"); try sync(store)
+        // A private recovery locator, never an authorization or an opened path.
+        try durableObject(control, name, try JSONSerialization.data(withJSONObject: ["operationId":request.operationId, "storagePath":request.storagePath]), mode: 0o600)
+        try checked(renameatx_np(control, name, control, "active.json", renameBoundary), "journal_io"); try sync(control)
     }
     func clearActiveIfKnown() throws {
         guard let journal, !journal.files.contains(where: { $0.state == "unknown" || $0.state == "intent" }), !journal.directories.contains(where: { $0.state == "unknown" || $0.state == "intent" }) else { return }
-        if let data = try readObject("active.json"), let active = try JSONSerialization.jsonObject(with: data) as? [String: Any], active["operationId"] as? String == request.operationId {
-            if unlinkat(store, "active.json", atBoundary) < 0 && errno != ENOENT { throw Failure("journal_io") }
-            try sync(store)
+        if let data = try readObject("active.json", directory: control), let active = try JSONSerialization.jsonObject(with: data) as? [String: Any], active["operationId"] as? String == request.operationId,
+           active["storagePath"] == nil || active["storagePath"] as? String == request.storagePath {
+            if unlinkat(control, "active.json", atBoundary) < 0 && errno != ENOENT { throw Failure("journal_io") }
+            try sync(control)
         }
     }
     func openRoot() throws {
@@ -256,31 +323,62 @@ final class ApplyOwner {
         try checked(flock(root, LOCK_EX | LOCK_NB), "source_busy")
         rootInfo = info
     }
+    func linksCurrent() throws {
+        let links = request.baselineLinks ?? []
+        guard links.count <= 30000 else { throw Failure("invalid_request") }
+        for link in links {
+            try relativePath(link.path)
+            let parts = link.path.split(separator: "/").map(String.init)
+            let parentPath = parts.dropLast().joined(separator: "/")
+            let parent = parentPath.isEmpty ? dup(root) : try beneath(root, parentPath, O_RDONLY | O_DIRECTORY)
+            guard parent >= 0 else { throw Failure("preflight_conflict") }
+            defer { close(parent) }
+            var before = stat()
+            guard fstatat(parent, parts.last!, &before, AT_SYMLINK_NOFOLLOW) == 0, before.st_mode & S_IFMT == S_IFLNK,
+                  before.st_dev == rootInfo?.st_dev, link.target.utf8.count <= 4096 else { throw Failure("preflight_conflict") }
+            var buffer = [UInt8](repeating: 0, count: 4097)
+            let count = readlinkat(parent, parts.last!, &buffer, buffer.count)
+            guard count >= 0, count <= 4096, Data(buffer.prefix(count)) == Data(link.target.utf8) else { throw Failure("preflight_conflict") }
+            var after = stat()
+            guard fstatat(parent, parts.last!, &after, AT_SYMLINK_NOFOLLOW) == 0, before.st_ino == after.st_ino,
+                  before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec, before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+                  before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec, before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw Failure("preflight_conflict") }
+        }
+    }
     func rootCurrent() throws {
         try live()
+        try linksCurrent()
         let current = open(request.sourcePath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard current >= 0 else { throw Failure("source_identity_changed") }; defer { close(current) }
         guard let info = rootInfo, same(info, try identity(current)), try pathOf(root) == request.sourcePath else { throw Failure("source_identity_changed") }
     }
-    func file(_ path: String) throws -> (Data, stat)? {
+    func file(_ path: String, text: Bool = false) throws -> FileImage? {
         let fd: Int32
         do { fd = try beneath(root, path) }
         catch let error as Failure { if error.code == "not_found" { return nil }; throw error }
         defer { close(fd) }
         let info = try identity(fd); try plainFile(info); try metadataSupported(fd)
         guard let rootInfo, info.st_dev == rootInfo.st_dev, info.st_uid == geteuid() else { throw Failure("unsupported_file") }
-        let data = try regularBytes(fd)
-        return (data, info)
+        return try streamFile(fd, text: text)
     }
     func matches(_ path: String, hash: String?, inode: UInt64? = nil, mode: UInt16? = nil, group: UInt32? = nil) throws -> Bool {
         guard let value = try file(path) else { return hash == nil }
-        return hash != nil && digest(value.0) == hash && (inode == nil || UInt64(value.1.st_ino) == inode) && (mode == nil || value.1.st_mode & 0o777 == mode) && (group == nil || value.1.st_gid == group)
+        return hash != nil && value.hash == hash && (inode == nil || UInt64(value.info.st_ino) == inode) && (mode == nil || value.info.st_mode & 0o777 == mode) && (group == nil || value.info.st_gid == group)
     }
     func storeMatches(_ path: String, hash: String?, inode: UInt64?, mode: UInt16? = nil, group: UInt32? = nil) throws -> Bool {
         let fd = openat(store, path, O_RDONLY | O_NONBLOCK | openBoundary)
         if fd < 0 { if errno == ENOENT { return false }; throw Failure("journal_io") }; defer { close(fd) }
-        let info = try identity(fd); try plainFile(info)
-        return digest(try regularBytes(fd)) == hash && (inode == nil || UInt64(info.st_ino) == inode) && (mode == nil || info.st_mode & 0o777 == mode) && (group == nil || info.st_gid == group)
+        let value = try streamFile(fd)
+        return value.hash == hash && (inode == nil || UInt64(value.info.st_ino) == inode) && (mode == nil || value.info.st_mode & 0o777 == mode) && (group == nil || value.info.st_gid == group)
+    }
+    func copyBaseline(_ path: String, name: String, expected: FileImage) throws {
+        let source = try beneath(root, path); defer { close(source) }
+        guard same(try identity(source), expected.info) else { throw Failure("preflight_conflict") }
+        let output = openat(store, name, O_WRONLY | O_CREAT | O_EXCL | openBoundary, 0o400)
+        guard output >= 0 else { throw Failure("journal_io") }; defer { close(output) }
+        let value = try streamFile(source, copyTo: output, text: true)
+        guard value.hash == expected.hash && value.bytes == expected.bytes else { throw Failure("source_changed") }
+        try sync(output, full: true); try sync(store)
     }
     func validateParents(_ path: String, capture: Bool = false) throws {
         let parts = path.split(separator: "/").map(String.init)
@@ -306,36 +404,32 @@ final class ApplyOwner {
             else { throw Failure("parent_identity_changed") }
         }
     }
-    func preflight(_ changes: [Change]) throws {
+    func afterSize(_ change: Change) -> Int {
+        if request.version == 2 { return change.afterBytes ?? -1 }
+        return change.afterBase64.flatMap { Data(base64Encoded: $0) }?.count ?? 0
+    }
+    func validateChanges(_ changes: [Change]) throws {
         guard changes.count <= 100 else { throw Failure("change_limit") }
         var paths = Set<String>(); var total = 0; var parentPaths = Set<String>()
-        for (index, change) in changes.enumerated() {
+        let fileLimit = request.version == 2 ? maxFile : legacyFile
+        for change in changes {
             try relativePath(change.path)
             let key = change.path.precomposedStringWithCanonicalMapping.lowercased()
             guard paths.insert(key).inserted, ["added", "modified", "deleted"].contains(change.kind), change.mode <= 0o777,
-                  change.beforeBytes >= 0, change.beforeBytes <= maxFile else { throw Failure("invalid_change") }
-            let after = change.afterBase64.flatMap { Data(base64Encoded: $0) }
+                  change.afterMode == nil || change.afterMode! <= 0o777,
+                  change.beforeBytes >= 0, change.beforeBytes <= fileLimit else { throw Failure("invalid_change") }
             guard (change.kind == "added") == (change.beforeHash == nil), (change.kind == "deleted") == (change.afterHash == nil),
-                  change.beforeHash == nil || hashValid(change.beforeHash!), change.afterHash == nil || hashValid(change.afterHash!),
-                  (change.kind == "deleted" && change.afterBase64 == nil) || (after != nil && digest(after!) == change.afterHash && after!.count <= maxFile && !after!.contains(0) && String(data: after!, encoding: .utf8) != nil) else { throw Failure("invalid_change") }
-            total += change.beforeBytes + (after?.count ?? 0)
-            guard total <= 8 * maxFile else { throw Failure("change_limit") }
-            do {
-                try validateParents(change.path, capture: true)
-                let before = try file(change.path)
-                guard (change.kind == "added" && before == nil) || (before != nil && digest(before!.0) == change.beforeHash && before!.0.count == change.beforeBytes && before!.1.st_mode & 0o777 == change.mode) else { throw Failure("preflight_conflict") }
-                if let before {
-                    guard !before.0.contains(0), String(data: before.0, encoding: .utf8) != nil else { throw Failure("unsupported_file") }
-                    journal!.files[index].originalInode = UInt64(before.1.st_ino)
-                    journal!.files[index].originalGroup = before.1.st_gid
-                    let backup = prefix + "-baseline-\(index)"
-                    try durableObject(store, backup, before.0)
-                    journal!.files[index].baselineBackup = backup
-                }
-            } catch {
-                journal!.files[index].state = "conflict"; journal!.files[index].error = (error as? Failure)?.code ?? "preflight_conflict"
-                throw error
+                  change.beforeHash == nil || hashValid(change.beforeHash!), change.afterHash == nil || hashValid(change.afterHash!) else { throw Failure("invalid_change") }
+            let size = afterSize(change)
+            if request.version == 2 {
+                guard change.afterBase64 == nil, size >= 0, size <= maxFile,
+                      change.kind != "deleted" || size == 0, change.kind != "added" || change.beforeBytes == 0 else { throw Failure("invalid_change") }
+            } else {
+                let data = change.afterBase64.flatMap { Data(base64Encoded: $0) }
+                guard (change.kind == "deleted" && change.afterBase64 == nil) || (data != nil && digest(data!) == change.afterHash && data!.count <= legacyFile && !data!.contains(0) && String(data: data!, encoding: .utf8) != nil) else { throw Failure("invalid_change") }
             }
+            total += change.beforeBytes + size
+            guard total <= (request.version == 2 ? 512 * 1024 * 1024 : 8 * legacyFile) else { throw Failure("change_limit") }
             let components = change.path.split(separator: "/")
             for count in 1..<components.count { parentPaths.insert(components.prefix(count).joined(separator: "/")) }
             guard parentPaths.count <= 1000, parentPaths.reduce(0, { $0 + $1.utf8.count }) <= 512 * 1024 else { throw Failure("change_limit") }
@@ -343,6 +437,65 @@ final class ApplyOwner {
         for path in paths {
             let parts = path.split(separator: "/")
             for index in 1..<parts.count { if paths.contains(parts.prefix(index).joined(separator: "/")) { throw Failure("unsafe_path") } }
+        }
+    }
+    func checkSpace(_ changes: [Change], contentReceived: Bool = false) throws {
+        let bytes = changes.reduce(0) { $0 + $1.beforeBytes + (contentReceived ? 0 : afterSize($1)) } + 16 * 1024 * 1024
+        for descriptor in [root, store] {
+            var info = statfs(); try checked(fstatfs(descriptor, &info), "space_unavailable")
+            guard info.f_bsize > 0 else { throw Failure("space_unavailable") }
+            guard UInt64(info.f_bavail) >= (UInt64(bytes) + UInt64(info.f_bsize) - 1) / UInt64(info.f_bsize),
+                  UInt64(info.f_ffree) >= UInt64(changes.count * 3 + 1100) else { throw Failure("insufficient_space") }
+        }
+    }
+    func receiveContents(_ changes: [Change]) throws {
+        try emit(["kind":"streamReady"])
+        for (index, change) in changes.enumerated() where change.kind != "deleted" {
+            let name = ".deepfield-apply-" + UUID().uuidString
+            journal!.files[index].stage = name; try persist()
+            let fd = openat(store, name, O_WRONLY | O_CREAT | O_EXCL | openBoundary, 0o600)
+            guard fd >= 0 else { throw Failure("journal_io") }; defer { close(fd) }
+            var hash = SHA256(); var text = TextValidation(); var offset = 0
+            while true {
+                try live()
+                let data = try readFrame(STDIN_FILENO, limit: maxContentFrame)
+                guard let frame = try? JSONDecoder().decode(ContentFrame.self, from: data), frame.index == index else { throw Failure("invalid_content") }
+                if frame.kind == "contentEnd" {
+                    try text.finish()
+                    guard offset == change.afterBytes, hash.finalize().map({ String(format: "%02x", $0) }).joined() == change.afterHash else { throw Failure("invalid_content") }
+                    try sync(fd, full: true); try sync(store)
+                    try emit(["kind":"streamFile", "index":index, "bytes":offset]); break
+                }
+                guard frame.kind == "content", frame.offset == offset, let encoded = frame.data,
+                      !encoded.isEmpty, encoded.utf8.count <= ((maxChunk + 2) / 3) * 4,
+                      let chunk = Data(base64Encoded: encoded), !chunk.isEmpty, chunk.count <= maxChunk,
+                      chunk.base64EncodedString() == encoded, chunk.count <= change.afterBytes! - offset else { throw Failure("invalid_content") }
+                try text.append(chunk); try writeAll(fd, chunk); hash.update(data: chunk); offset += chunk.count
+                try emit(["kind":"streamAck", "index":index, "offset":offset])
+            }
+        }
+        let complete = try readFrame(STDIN_FILENO, limit: maxContentFrame)
+        guard let frame = try? JSONDecoder().decode(ContentFrame.self, from: complete), frame.kind == "contentComplete", frame.index == nil, frame.offset == nil, frame.data == nil else { throw Failure("invalid_content") }
+        try live()
+    }
+    func preflight(_ changes: [Change]) throws {
+        try linksCurrent()
+        for (index, change) in changes.enumerated() {
+            do {
+                try validateParents(change.path, capture: true)
+                let before = try file(change.path, text: true)
+                guard (change.kind == "added" && before == nil) || (before != nil && before!.hash == change.beforeHash && before!.bytes == change.beforeBytes && before!.info.st_mode & 0o777 == change.mode) else { throw Failure("preflight_conflict") }
+                if let before {
+                    journal!.files[index].originalInode = UInt64(before.info.st_ino)
+                    journal!.files[index].originalGroup = before.info.st_gid
+                    let backup = prefix + "-baseline-\(index)"
+                    try copyBaseline(change.path, name: backup, expected: before)
+                    journal!.files[index].baselineBackup = backup
+                }
+            } catch {
+                journal!.files[index].state = "conflict"; journal!.files[index].error = (error as? Failure)?.code ?? "preflight_conflict"
+                throw error
+            }
         }
     }
     func parents(_ path: String) throws {
@@ -375,22 +528,26 @@ final class ApplyOwner {
         let change = journal!.files[index].change
         if change.kind == "deleted" { return }
         try rootCurrent()
-        let name = ".deepfield-apply-" + UUID().uuidString
-        journal!.files[index].stage = name; try persist()
-        let data = Data(base64Encoded: change.afterBase64!)!
-        try durableObject(store, name, data, mode: mode_t(change.kind == "added" ? 0o644 : change.mode))
-        let fd = try beneath(store, name)
-        if let group = journal!.files[index].originalGroup {
-            try checked(fchown(fd, uid_t.max, group), "unsupported_metadata")
-            // Preserve existing permissions even when the app's umask is
-            // stricter. New files retain normal non-executable umask behavior.
-            try checked(fchmod(fd, mode_t(change.mode)), "unsupported_metadata")
-            try sync(fd, full: true)
+        let name: String
+        if request.version == 2 {
+            guard let staged = journal!.files[index].stage, try storeMatches(staged, hash: change.afterHash, inode: nil) else { throw Failure("stage_changed") }
+            name = staged
+        } else {
+            name = ".deepfield-apply-" + UUID().uuidString
+            journal!.files[index].stage = name; try persist()
+            try durableObject(store, name, Data(base64Encoded: change.afterBase64!)!, mode: mode_t(change.kind == "added" ? 0o644 : change.mode))
         }
+        let fd = try beneath(store, name); defer { close(fd) }
+        if let group = journal!.files[index].originalGroup { try checked(fchown(fd, uid_t.max, group), "unsupported_metadata") }
+        if request.version == 2 || change.kind != "added" {
+            let mode = request.version == 2 ? change.afterMode ?? (change.kind == "added" ? 0o644 : change.mode) : change.mode
+            try checked(fchmod(fd, mode_t(mode)), "unsupported_metadata")
+        }
+        try sync(fd, full: true)
         let info = try identity(fd)
         journal!.files[index].candidateInode = UInt64(info.st_ino)
         journal!.files[index].targetMode = info.st_mode & 0o777
-        close(fd); try persist()
+        try persist()
     }
     func classifyStatus() -> String {
         guard let journal else { return "unknown" }
@@ -519,13 +676,18 @@ final class ApplyOwner {
         if request.action == "inspect" { try emit(["kind":"result", "status":"not_found"]); return }
         try openRoot(); try setActive()
         let changes = request.changes ?? []
-        journal = Journal(version: 1, operationId: request.operationId, fingerprint: request.fingerprint, revision: request.revision,
+        journal = Journal(version: request.version, operationId: request.operationId, fingerprint: request.fingerprint, revision: request.revision,
             sourcePath: request.sourcePath, sourceDevice: request.sourceDevice, sourceInode: request.sourceInode, files: changes.map { FileState(change: $0) })
         try persist()
         do {
-            try preflight(changes); try persist(); try checkpoint("preflight")
+            try validateChanges(changes); try checkSpace(changes)
+            if request.version == 2 { try receiveContents(changes) }
+            try checkSpace(changes, contentReceived: request.version == 2)
+            try preflight(changes)
+            for index in changes.indices { try stage(index) }
+            try persist(); try checkpoint("preflight")
             for index in changes.indices {
-                do { try parents(changes[index].path); try stage(index); try commit(index) }
+                do { try parents(changes[index].path); try commit(index) }
                 catch {
                     let code = (error as? Failure)?.code ?? "apply_io"
                     if journal!.files[index].state != "conflict" { journal!.files[index].state = journal!.files[index].state == "intent" ? "unknown" : "conflict" }
@@ -549,8 +711,9 @@ do {
         try probe(CommandLine.arguments[2])
         print("{\"supported\":true}")
     } else {
-        let input = try readFrame(STDIN_FILENO, limit: 16 * maxFile)
+        let input = try readFrame(STDIN_FILENO, limit: 16 * legacyFile)
         let request = try JSONDecoder().decode(Request.self, from: input)
+        if request.version == 2 && input.count + 1 > maxContentFrame { throw Failure("invalid_request") }
         try ApplyOwner(request).run()
     }
 } catch {

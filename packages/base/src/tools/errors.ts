@@ -1,6 +1,7 @@
 export type ToolFailureCode =
   | "version_conflict"
   | "execution_unavailable"
+  | "execution_busy"
   | "execution_unknown"
   | "execution_limit"
   | "edit_not_found"
@@ -36,6 +37,7 @@ export type ToolFailureCode =
 export const TOOL_FAILURE_MESSAGES: Record<ToolFailureCode, string> = {
   version_conflict: "文件在读取后发生变化或尚未读取，请重新读取后修改。",
   execution_unavailable: "代码执行环境或本次任务授权尚未就绪，请先准备代码任务。",
+  execution_busy: "辅助执行槽位正在使用，本次检查未启动；请等待已有任务结束，不要自动重试或取消其他任务。",
   execution_unknown: "操作结果尚未确认，已停止继续修改；请检查本次任务记录，勿重复执行。",
   execution_limit: "本次代码任务已达到文件、操作或时间限制，请缩小任务后再试。",
   edit_not_found: "未找到需要替换的原文，文件未修改；请重新读取后提供准确原文。",
@@ -62,7 +64,7 @@ export const TOOL_FAILURE_MESSAGES: Record<ToolFailureCode, string> = {
   unsupported_content_type: "unsupported content type",
   parse_failed: "parse failed",
   access_restricted: "网页访问受限：检测到安全验证或登录阻挡，未取得可用正文。",
-  content_unavailable: "网页内容不可用：响应中未提取到可用正文，可能需要页面脚本加载。",
+  content_unavailable: "内容不可用：未取得可读取的正文或内容引用已失效。",
   invalid_output: "invalid tool output",
   executor_failed: "executor failed",
   audit_failed: "audit failed",

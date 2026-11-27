@@ -3,6 +3,7 @@ import { mkdtemp, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
+import { createWorkspaceBudget } from './workspace-content-store.js';
 import { receiveArtifact } from './receive-artifact.js';
 
 const roots: string[] = [];
@@ -14,7 +15,7 @@ async function* body(text: string) { yield Buffer.from(text); }
 
 test('receives exact bytes into private objects, retaining logical paths without materializing guest paths', async () => {
   const root = await storage();
-  const result = await receiveArtifact({ storage: root, manifest: [entry('src/main.ts')], read: () => body('hello') });
+  const result = await receiveArtifact({ storage: root, manifest: [entry('src/main.ts')], budget: createWorkspaceBudget(root), read: () => body('hello') });
   expect(await readFile(join(result.storagePath, result.files[0]!.object), 'utf8')).toBe('hello');
   expect(result.files[0]).toMatchObject({ path: 'src/main.ts', bytes: 5, sha256: digest('hello') });
   expect(await readdir(result.storagePath)).toEqual(['0']);
@@ -37,7 +38,7 @@ test('rejects unsafe paths, links, case collisions and parent/file conflicts bef
 test('rejects truncated, oversized and corrupted bodies without leaving a completed artifact', async () => {
   const root = await storage();
   for (const text of ['hell', 'hello!', 'HELLO']) {
-    await expect(receiveArtifact({ storage: root, manifest: [entry('file')], read: () => body(text) })).rejects.toThrow('artifact_content');
+    await expect(receiveArtifact({ storage: root, manifest: [entry('file')], budget: createWorkspaceBudget(root), read: () => body(text) })).rejects.toThrow('artifact_content');
     expect(await readdir(root)).toEqual([]);
   }
 });

@@ -33,13 +33,13 @@ it('binds child reads to the current parent scope, shares budget and rejects for
     runtime.bindCodingChild('child', { chatRequestId: 'parent' });
     const tools = runtime.createAgentTools({ traceId: 'child', actor: 'child_agent' });
     const read = tools.find(tool => tool.name === 'read')!;
-    expect(JSON.stringify(await read.execute('read-call', { path: 'example.ts' }))).toContain('answer = 42');
+    expect(JSON.stringify(await read.execute('read-call', { path: '/workspace/example.ts' }))).toContain('answer = 42');
     expect(calls.find(call => call.method === 'coding.call').payload).toMatchObject({ chatRequestId: 'parent', actor: 'child_agent', toolCallId: 'child:read-call' });
     expect(runtime.budgetSnapshot('parent').total.consumed).toBe(1);
     const list = tools.find(tool => tool.name === 'list_files')!;
-    expect(JSON.stringify(await list.execute('list-call', { path: '.' }))).toContain('example.ts');
+    expect(JSON.stringify(await list.execute('list-call', { path: '/workspace' }))).toContain('example.ts');
     const search = tools.find(tool => tool.name === 'search_files')!;
-    expect(JSON.stringify(await search.execute('search-call', { path: '.', query: 'answer' }))).toContain('answer = 42');
+    expect(JSON.stringify(await search.execute('search-call', { path: '/workspace', query: 'answer' }))).toContain('answer = 42');
     for (const actor of ['child_agent', 'capability'] as const) {
       await expect(runtime.run({ requestId: 'direct', kind: 'tool.run', executionId: `write-${actor}`, traceId: 'child', actor, tool: { name: 'write', version: 1 }, input: { path: 'example.ts', content: 'denied' } }, () => {}, new AbortController().signal)).resolves.toMatchObject({ status: 'failed' });
       await expect(runtime.run({ requestId: 'direct', kind: 'tool.run', executionId: `edit-${actor}`, traceId: 'child', actor, tool: { name: 'edit', version: 1 }, input: { path: 'example.ts', edits: [{ oldText: '42', newText: '0' }] } }, () => {}, new AbortController().signal)).resolves.toMatchObject({ status: 'failed' });
@@ -52,7 +52,7 @@ it('binds child reads to the current parent scope, shares budget and rejects for
     await expect(client.request('coding.call', { chatRequestId: 'parent', actor: 'child_agent', toolCallId: 'direct-write', command: { operation: 'write', path: 'example.ts', text: 'forbidden', expectedVersion: null } })).resolves.toMatchObject({ result: { status: 'error', code: 'permission_denied' } });
     await expect(client.request('coding.call', { chatRequestId: 'parent', actor: 'child_agent', toolCallId: 'direct-exec', command: { operation: 'exec', command: 'touch forbidden', timeoutSeconds: 1 } })).resolves.toMatchObject({ result: { status: 'error', code: 'permission_denied' } });
     workspace.cancel('parent');
-    await expect(read.execute('stale-read', { path: 'example.ts' })).rejects.toThrow('scope_closed');
+    await expect(read.execute('stale-read', { path: '/workspace/example.ts' })).rejects.toThrow('scope_closed');
     await workspace.end('parent');
     workspace.clear('conversation');
     await workspace.choose('conversation', async () => source);

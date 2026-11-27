@@ -1,6 +1,6 @@
 import { BaseError } from '../errors/index.js';
 import { ExecutionRejectedError } from './index.js';
-import type { ExecutionIdentity, ExecutionMutation, ExecutionMutationResult, ExecutionReceipt, ExecutionReceiptStore, ExecutionSessionPort, ExecutionTerminal } from './index.js';
+import type { ExecutionReadPageOptions, ExecutionListPageOptions, ExecutionSearchPageOptions, ExecutionIdentity, ExecutionMutation, ExecutionMutationResult, ExecutionReceipt, ExecutionReceiptStore, ExecutionSessionPort, ExecutionTerminal } from './index.js';
 export type * from './index.js';
 
 /** A host constructs one owner per task. Read-only delegates are separate bound ports;
@@ -36,6 +36,30 @@ export class ExecutionTask {
   search(path: string, query: string, offset = 0, limit = 100) {
     return this.serial(async () => { const value = await this.options.session.search(path, query, offset, limit); this.assertActive(); return value; });
   }
+  readPage(path: string, options?: ExecutionReadPageOptions) {
+    return this.serial(async () => {
+      if (!this.options.session.readPage) throw new ExecutionRejectedError('execution_read_page_unsupported');
+      const result = await this.options.session.readPage(path, options); this.assertActive(); return result;
+    });
+  }
+  listPage(path: string, options?: ExecutionListPageOptions) {
+    return this.serial(async () => {
+      if (!this.options.session.listPage) throw new ExecutionRejectedError('execution_list_page_unsupported');
+      const result = await this.options.session.listPage(path, options); this.assertActive(); return result;
+    });
+  }
+  searchPage(path: string, query: string, options?: ExecutionSearchPageOptions) {
+    return this.serial(async () => {
+      if (!this.options.session.searchPage) throw new ExecutionRejectedError('execution_search_page_unsupported');
+      const result = await this.options.session.searchPage(path, query, options); this.assertActive(); return result;
+    });
+  }
+  checkpoint() {
+    return this.serial(async () => {
+      if (!this.options.session.checkpoint) throw new ExecutionRejectedError('execution_checkpoint_unsupported');
+      const result = await this.options.session.checkpoint(); this.assertActive(); return result;
+    });
+  }
   mutate(operationId: string, input: ExecutionMutation): Promise<ExecutionMutationResult> {
     return this.serial(async () => {
       if (!operationId || operationId.length > 200) throw new BaseError('execution_invalid_operation', 'input');
@@ -55,7 +79,8 @@ export class ExecutionTask {
       this.assertActive();
       let result: ExecutionMutationResult;
       try {
-        result = input.kind === 'write'
+        if (input.kind === 'integrate' && !this.options.session.integrate) throw new ExecutionRejectedError('execution_integration_unsupported');
+        result = input.kind === 'integrate' ? await this.options.session.integrate!(input) : input.kind === 'write'
           ? await this.options.session.write(input.path, input.text, input.expectedVersion)
           : await this.options.session.exec(input.command, input.timeoutSeconds);
         await this.options.receipts.put({ ...receipt, state: 'completed', result });

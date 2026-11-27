@@ -155,9 +155,11 @@ export function createTrustedToolSet(actor: ToolActor, networkEnabled = false, c
   }
   if (codingEnabled && (actor === "main_agent" || actor === "child_agent")) {
     for (const name of CODING_TOOL_NAMES) grants.push({ identity: { name, version: 1 }, actor, effect: "project.read" });
-    if (codingEditable && actor === "main_agent") {
+    if (codingEditable) {
       for (const tool of CODING_MUTATION_TOOLS) grants.push({ identity: { name: tool.name, version: 1 }, actor, effect: tool.effect });
+      grants.push({ identity: { name: "read_command_output", version: 1 }, actor, effect: "project.read" });
       grants.push({ identity: { name: "finish_coding", version: 1 }, actor, effect: "local.compute" });
+      grants.push({ identity: { name: "discover_coding_tools", version: 1 }, actor, effect: "local.compute" });
     }
   }
   return new ToolSet(grants);
@@ -237,6 +239,8 @@ export interface UtilityToolRuntime extends ToolRuntime {
   attachBudgetScope(traceId: string, scopeId: string): void;
   /** Coordinator-only inheritance. Model-supplied child context cannot bind a project. */
   bindCodingChild(traceId: string, binding: CodingToolBinding): void;
+  /** Coordinator invalidates parent observations after a committed integration. */
+  invalidateCodingReadVersions(traceId: string): void;
   releaseBudgetScope(scopeId: string): boolean;
   /** Explicit end-of-trace; false while the trace has in-flight tokens. */
   releaseTrace(traceId: string): boolean;
@@ -272,7 +276,7 @@ export function createToolRuntime(options: ToolRuntimeOptions): UtilityToolRunti
   const searchSessions = new SearchSessionRegistry();
   registry.register(createSearchWebDefinition((traceId) => searchSessions.get(traceId)));
   if (options.codingHost) {
-    const [read, list, search, edit, write, bash, finish] = createCodingToolDefinitions(options.codingHost, traceId => codingBindings.get(traceId));
+    const [read, list, search, edit, write, bash, finish, readCommandOutput, discover] = createCodingToolDefinitions(options.codingHost, traceId => codingBindings.get(traceId));
     registry.register(read);
     registry.register(list);
     registry.register(search);
@@ -280,6 +284,8 @@ export function createToolRuntime(options: ToolRuntimeOptions): UtilityToolRunti
     registry.register(write);
     registry.register(bash);
     registry.register(finish);
+    registry.register(readCommandOutput);
+    registry.register(discover);
   }
   if (options.registerProbe === true) {
     registry.register(echoProbeDefinition());
@@ -326,8 +332,10 @@ export function createToolRuntime(options: ToolRuntimeOptions): UtilityToolRunti
     },
     bindCodingChild(traceId, binding) {
       if (!options.codingHost || !traceScopes.has(traceId) || codingBindings.has(traceId) || !binding.chatRequestId || traceId === binding.chatRequestId) throw new Error("invalid_coding_child_binding");
-      codingBindings.set(traceId, { chatRequestId: binding.chatRequestId, editable: false, readVersions: new Map() });
+      if (binding.childRunId !== undefined && binding.childRunId !== traceId) throw new Error("invalid_coding_child_binding");
+      codingBindings.set(traceId, { chatRequestId: binding.chatRequestId, ...(binding.childRunId ? { childRunId: binding.childRunId } : {}), editable: binding.childRunId === traceId && binding.editable === true, readVersions: new Map() });
     },
+    invalidateCodingReadVersions(traceId) { codingBindings.get(traceId)?.readVersions.clear(); },
     releaseBudgetScope(scopeId) {
       if (sharedBudgets.get(scopeId)?.activeCount()) return false;
       if ([...traceScopes.values()].includes(scopeId)) return false;
@@ -342,6 +350,8 @@ export function createToolRuntime(options: ToolRuntimeOptions): UtilityToolRunti
     budgetSnapshot: (traceId) => budgetFor(traceId).snapshot(),
     releaseTrace(traceId) {
       if (traceScopes.has(traceId)) {
+        codingBindings.get(traceId)?.commandOutputs?.close();
+        codingBindings.get(traceId)?.searchProjection?.close();
         codingBindings.delete(traceId);
         traceScopes.delete(traceId);
         resourceStore.releaseTrace(traceId);
@@ -350,6 +360,8 @@ export function createToolRuntime(options: ToolRuntimeOptions): UtilityToolRunti
       }
       const released = tracePool.releaseTrace(traceId);
       if (released) {
+        codingBindings.get(traceId)?.commandOutputs?.close();
+        codingBindings.get(traceId)?.searchProjection?.close();
         codingBindings.delete(traceId);
         resourceStore.releaseTrace(traceId);
         searchSessions.release(traceId);
@@ -398,7 +410,7 @@ export function createToolRuntime(options: ToolRuntimeOptions): UtilityToolRunti
         ...(context.batchId !== undefined ? { batchId: context.batchId } : {}),
         ...(context.batchScopeFor !== undefined ? { batchScopeFor: context.batchScopeFor } : {}),
         toolSet: context.networkEnabled === true || codingEnabled
-          ? createTrustedToolSet(context.actor, context.networkEnabled === true, codingEnabled, context.coding?.editable === true)
+          ? createTrustedToolSet(context.actor, context.networkEnabled === true, codingEnabled, codingBindings.get(context.traceId)?.editable === true)
           : toolSetByActor.get(context.actor) ?? createTrustedToolSet(context.actor),
       });
       const searchTool = tools.find((tool) => tool.name === "web_search");

@@ -18,6 +18,8 @@ struct Input: ReaderStream {
 final class StandardInputFrames: @unchecked Sendable {
     private var pending = Data()
     private var bytes = 0
+    private var maximum = 256 * 1024 * 1024
+    func allowWorkspaceTransfers() { maximum += 122 * WorkspaceWirePolicy.transferBytes }
     func next(limit: Int) throws -> Data? {
         while true {
             if let newline = pending.firstIndex(of: 10) {
@@ -39,7 +41,7 @@ final class StandardInputFrames: @unchecked Sendable {
                 return nil
             }
             bytes += count
-            guard bytes <= 256 * 1024 * 1024 else { throw ValidationError("stdin total limit") }
+            guard bytes <= maximum else { throw ValidationError("stdin total limit") }
             pending.append(contentsOf: buffer.prefix(count))
         }
     }
@@ -72,9 +74,27 @@ final class Output: Writer, @unchecked Sendable {
     private let limit: Int
     private let handle: FileHandle
     private let diagnostic: Bool
-    init(limit: Int, handle: FileHandle, diagnostic: Bool = false) { self.limit = limit; self.handle = handle; self.diagnostic = diagnostic }
+    private let workspaceBudget: WorkspaceFrameBudget?
+    private var pending = Data()
+    init(limit: Int, handle: FileHandle, diagnostic: Bool = false, workspace: Bool = false) {
+        self.limit = limit; self.handle = handle; self.diagnostic = diagnostic
+        workspaceBudget = workspace ? WorkspaceFrameBudget(normalLimit: limit) : nil
+    }
     func write(_ data: Data) throws {
         lock.lock(); defer { lock.unlock() }
+        if let workspaceBudget {
+            guard data.count <= 8 * 1024 * 1024 else { throw ValidationError("guest output chunk limit") }
+            pending.append(data)
+            while let newline = pending.firstIndex(of: 10) {
+                let length = pending.distance(from: pending.startIndex, to: newline) + 1
+                guard length <= 8 * 1024 * 1024 else { throw ValidationError("guest output frame limit") }
+                let frame = Data(pending.prefix(length)); pending.removeFirst(length)
+                try workspaceBudget.accept(frame)
+                try handle.write(contentsOf: frame)
+            }
+            guard pending.count <= 8 * 1024 * 1024 else { throw ValidationError("guest output frame limit") }
+            return
+        }
         guard data.count <= limit - count else { throw ValidationError("guest output limit exceeded") }
         count += data.count
         if diagnostic {
@@ -85,7 +105,7 @@ final class Output: Writer, @unchecked Sendable {
             try handle.write(contentsOf: data)
         }
     }
-    func close() throws {}
+    func close() throws { guard pending.isEmpty else { throw ValidationError("guest incomplete output frame") } }
 }
 
 func boundedFile(_ path: String, limit: Int) throws -> Data {
@@ -121,20 +141,28 @@ struct Run: AsyncParsableCommand {
     @Option var supervisor: String
     @Option var request: String?
     @Flag var interactive = false
+    @Option var slotId: String = "slot-0"
+    @Option var workspaceGroupRoot: String?
 
     func run() async throws {
-        let runtimeLock = try ExecutionRuntimeLock(runtimeRoot: URL(fileURLWithPath: runtimeRoot))
+        let template = URL(fileURLWithPath: runtimeRoot)
+        let runtimeLock = try ExecutionRuntimeLock(runtimeRoot: template, shared: true)
         defer { runtimeLock.unlock() }
+        let slotLock = try ExecutionRuntimeLock(runtimeRoot: template, slotID: slotId)
+        defer { slotLock.unlock() }
         let kernelData = try boundedFile(kernel, limit: 64 * 1024 * 1024)
         let kernelDigest = SHA256.hash(data: kernelData).map { String(format: "%02x", $0) }.joined()
         guard kernelDigest == "67bac9f416af4cdc9b151e4ba4962d6515e0ad7acc53816761cf964aa6af6ea0" else {
             throw ValidationError("kernel digest mismatch")
         }
-        let scriptData = try boundedFile(supervisor, limit: 64 * 1024)
+        let scriptData = try boundedFile(supervisor, limit: 128 * 1024)
         guard let script = String(data: scriptData, encoding: .utf8) else { throw ValidationError("invalid supervisor encoding") }
         let frames = interactive ? StandardInputFrames() : nil
         let input: Data
         if let frames {
+            // Readiness for trusted process owners, before the blocking input
+            // read. No workspace or VM exists yet; both runtime locks are held.
+            try FileHandle.standardError.write(contentsOf: Data("{\"kind\":\"hostRuntimeReady\"}\n".utf8))
             guard request == nil, let initial = try frames.next(limit: 32 * 1024 * 1024) else { throw ValidationError("interactive initial frame missing") }
             input = initial
         } else {
@@ -147,18 +175,29 @@ struct Run: AsyncParsableCommand {
             throw ValidationError("invalid execution identity")
         }
         guard (fields["mode"] as? String == "interactive") == interactive else { throw ValidationError("execution mode mismatch") }
+        let workspaceTransfer = fields["version"] as? Int == 2
+        guard fields["version"] as? Int == 1 || (workspaceTransfer && interactive && fields["workspaceTransfer"] as? Bool == true && fields["files"] == nil && fields["workspaceTree"] == nil) else {
+            throw ValidationError("execution protocol version")
+        }
+        if workspaceTransfer {
+            guard fields["workspacePolicy"] as? Int == WorkspaceWirePolicy.version else { throw ValidationError("workspace policy version") }
+            frames?.allowWorkspaceTransfers()
+        }
         func phase(_ value: String) throws {
             var data = try JSONSerialization.data(withJSONObject: ["kind":"hostDiagnostic", "runId":runID, "generation":generation, "phase":value])
             data.append(10)
             try FileHandle.standardError.write(contentsOf: data)
         }
         let channel = interactive ? InteractiveInput(initial: input) : nil
-        let root = URL(fileURLWithPath: runtimeRoot)
+        let slot = try RuntimeSlot(template: template, slotID: slotId, runID: runID, generation: generation, workspaceGroupRoot: workspaceGroupRoot.map { URL(fileURLWithPath: $0) })
+        var started = false
+        defer { if !started { try? slot.markStopped() } }
+        let root = slot.store
         let store = try ImageStore(path: root, contentStore: LocalContentStore(path: root.appendingPathComponent("content")))
-        let image = try await store.get(reference: "deepfield.local/coding:runtime-2", pull: false)
+        let image = try await store.get(reference: "deepfield.local/coding:runtime-3", pull: false)
         let index = try await image.index()
         guard index.manifests.count == 1,
-              index.manifests[0].digest == "sha256:2be3efe0de144489e9e1837c363e1015aca05d9a7b8bffbedc9c6a0be4aebdb9" else {
+              index.manifests[0].digest == "sha256:c8feed4347872ed2ce160057990e6d6448a6c64f0f46b6a4f755e0eafa39174a" else {
             throw ValidationError("runtime digest mismatch")
         }
         let initImage = try await store.get(reference: "ghcr.io/apple/containerization/vminit:0.54.0", pull: false)
@@ -174,7 +213,7 @@ struct Run: AsyncParsableCommand {
         let containerID = "deepfield-" + UUID().uuidString.lowercased()
         try phase("unpacking")
         let container = try await manager.create(containerID, image: image,
-            rootfsSizeInBytes: 512 * 1024 * 1024, networking: false,
+            rootfsSizeInBytes: 2 * 1024 * 1024 * 1024, networking: false,
             vm: VMResources(cpus: 2, memoryInBytes: 512 * 1024 * 1024)) { config in
                 config.cpus = 2
                 config.memoryInBytes = 384 * 1024 * 1024
@@ -183,7 +222,7 @@ struct Run: AsyncParsableCommand {
                 config.process.workingDirectory = "/"
                 if let channel { config.process.stdin = channel }
                 else { config.process.stdin = Input(data: input) }
-                config.process.stdout = Output(limit: 64 * 1024 * 1024, handle: .standardOutput)
+                config.process.stdout = Output(limit: 64 * 1024 * 1024, handle: .standardOutput, workspace: workspaceTransfer)
                 config.process.stderr = Output(limit: 64 * 1024, handle: .standardError, diagnostic: true)
                 // Only the trusted supervisor receives mount authority.
                 config.process.capabilities.bounding.append(.sysAdmin)
@@ -199,6 +238,7 @@ struct Run: AsyncParsableCommand {
         }
         do {
             try phase("starting")
+            started = true
             try await container.create()
             try await container.start()
             try phase("running")
@@ -212,9 +252,46 @@ struct Run: AsyncParsableCommand {
             if let frames, let channel {
                 inputTask = Task.detached {
                     do {
+                        let workspaceBudget = workspaceTransfer ? WorkspaceFrameBudget(normalLimit: 256 * 1024 * 1024) : nil
                         var sequence = 0
                         var operations = Set<String>()
-                        while let frame = try frames.next(limit: 2 * 1024 * 1024) {
+                        var transferring = workspaceTransfer
+                        var operationTransfer: String?
+                        var transferID: String?
+                        var transferFrames = 0
+                        let transferKinds: Set<String> = ["workspaceBegin", "workspaceManifest", "workspaceManifestEnd", "workspaceChunk", "workspaceFileEnd", "workspaceEnd", "workspaceAck", "workspaceNeed", "workspaceAccepted"]
+                        while let frame = try frames.next(limit: workspaceTransfer ? (transferring ? 1024 * 1024 : 2 * 1024 * 1024) : 32 * 1024 * 1024) {
+                            try workspaceBudget?.accept(frame)
+                            let parsed = try JSONSerialization.jsonObject(with: frame) as? [String: Any]
+                            if parsed?["version"] as? Int == 2 {
+                                guard frame.count <= 1024 * 1024,
+                                      let value = parsed, workspaceTransfer,
+                                      value["runId"] as? String == runID,
+                                      value["generation"] as? String == generation,
+                                      let kind = value["kind"] as? String, transferKinds.contains(kind),
+                                      let id = value["transferId"] as? String, !id.isEmpty, id.count <= 128 else {
+                                    throw ValidationError("workspace transfer identity")
+                                }
+                                if transferring {
+                                    guard value["operationId"] == nil else { throw ValidationError("initial workspace operation identity") }
+                                } else {
+                                    guard let operationTransfer, value["operationId"] as? String == operationTransfer else { throw ValidationError("workspace operation identity") }
+                                }
+                                if let transferID {
+                                    guard id == transferID && kind != "workspaceBegin" else { throw ValidationError("workspace transfer replay") }
+                                } else {
+                                    if transferring { guard kind == "workspaceBegin" else { throw ValidationError("workspace transfer begin missing") } }
+                                    transferID = id
+                                }
+                                transferFrames += 1
+                                guard transferFrames <= WorkspaceWirePolicy.transferFrames else { throw ValidationError("workspace transfer frame count") }
+                                try channel.send(frame)
+                                if kind == "workspaceEnd" || kind == "workspaceAccepted" {
+                                    transferring = false
+                                }
+                                continue
+                            }
+                            guard !transferring else { throw ValidationError("initial workspace transfer incomplete") }
                             guard let operation = try JSONSerialization.jsonObject(with: frame) as? [String: Any],
                                   operation["version"] as? Int == 1,
                                   operation["runId"] as? String == runID,
@@ -225,11 +302,23 @@ struct Run: AsyncParsableCommand {
                                   !operationID.isEmpty, operationID.count <= 128,
                                   operations.insert(operationID).inserted else { throw ValidationError("operation identity or sequence") }
                             sequence += 1
+                            operationTransfer = workspaceTransfer && ["checkpoint", "integrate", "close"].contains(operation["operation"] as? String ?? "") ? operationID : nil
+                            transferID = nil
+                            transferFrames = 0
                             try channel.send(frame)
                         }
                         channel.finish()
                         await lifetime.cancel()
                     } catch {
+                        if workspaceTransfer {
+                            // Fixed validation messages carry the rejection reason;
+                            // parser errors must never echo source frame contents.
+                            let reason = (error as? ValidationError)?.message ?? "invalid workspace control input"
+                            if var diagnostic = try? JSONSerialization.data(withJSONObject: ["kind":"hostDiagnostic", "runId":runID, "generation":generation, "phase":"controlInputRejected", "reason":String(reason.prefix(512))]) {
+                                diagnostic.append(10)
+                                try? FileHandle.standardError.write(contentsOf: diagnostic)
+                            }
+                        }
                         channel.finish()
                         await lifetime.cancel()
                     }
@@ -241,6 +330,7 @@ struct Run: AsyncParsableCommand {
             let status = try await container.wait(timeoutInSeconds: interactive ? 1260 : 300)
             try await lifetime.stop()
             stopped = true
+            try slot.markStopped()
             try receipt("stopped")
             try manager.delete(containerID)
             if await lifetime.cancelled { throw ExitCode(130) }
@@ -251,6 +341,7 @@ struct Run: AsyncParsableCommand {
                 do {
                     try await lifetime.stop()
                     stopped = true
+                    try slot.markStopped()
                     try receipt("stopped")
                     try manager.delete(containerID)
                 } catch {

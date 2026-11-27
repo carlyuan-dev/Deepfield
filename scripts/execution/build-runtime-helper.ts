@@ -18,7 +18,11 @@ export async function buildExecutionRuntimeHelper(
   await mkdir(cache, { recursive: true, mode: 0o700 });
   await mkdir(dirname(destination), { recursive: true });
   const staged = join(dirname(destination), `.DeepfieldExecutionProbe-${randomUUID()}`);
-  const env = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: tmpdir(), CLANG_MODULE_CACHE_PATH: cache, SWIFTPM_MODULECACHE_OVERRIDE: cache };
+  // Keep the developer's configured download route while excluding unrelated
+  // runtime secrets and tool overrides from the native build environment.
+  const proxy = Object.fromEntries(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+    'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'].flatMap(key => process.env[key] ? [[key, process.env[key]!]] : []));
+  const env = { ...proxy, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: tmpdir(), CLANG_MODULE_CACHE_PATH: cache, SWIFTPM_MODULECACHE_OVERRIDE: cache };
   const args = ['swift', 'build', '--configuration', 'release', '--package-path', source, '--scratch-path', resolve(scratchPath), '--disable-sandbox', '--jobs', '6'];
   try {
     execFileSync('/usr/bin/xcrun', args, { env, stdio: 'inherit' });

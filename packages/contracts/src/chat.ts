@@ -22,10 +22,16 @@ export const AgentContextMessageSchema = Type.Object(
 );
 export type AgentContextMessage = Static<typeof AgentContextMessageSchema>;
 
+/** Product-owned system text is kept in order beside its legacy rendering.
+ * Unknown sources and callers without matching provenance remain protected. */
+export const ProductSystemPromptBlockSchema = Type.Object({ source: Type.String(), text: Type.String() }, { additionalProperties: false });
+export type ProductSystemPromptBlock = Static<typeof ProductSystemPromptBlockSchema>;
+
 export const AgentContextSnapshotSchema = Type.Object(
   {
     conversationId: Type.String(),
     systemPrompt: Type.String(),
+    productSystemPromptBlocks: Type.Optional(Type.Array(ProductSystemPromptBlockSchema)),
     humanPrompt: Type.Optional(Type.String()),
     memory: Type.Optional(ChatMemorySnapshotSchema),
     coding: Type.Optional(CodingContextSchema),
@@ -47,6 +53,15 @@ export const AgentContextSnapshotSchema = Type.Object(
   { additionalProperties: false },
 );
 export type AgentContextSnapshot = Static<typeof AgentContextSnapshotSchema>;
+
+/** Exact full rendering checks both source order and positions. Never search
+ * mixed prose for a familiar sentence to infer its ownership. */
+export function productSystemPromptBlocks(context: Pick<AgentContextSnapshot, 'systemPrompt' | 'productSystemPromptBlocks'>): ProductSystemPromptBlock[] {
+  const blocks = context.productSystemPromptBlocks;
+  return blocks && blocks.map(block => block.text).join('\n') === context.systemPrompt
+    ? blocks.map(block => ({ ...block }))
+    : [{ source: 'unattributed', text: context.systemPrompt }];
+}
 
 export const ChatRequestOptionsSchema = Type.Object(
   {
@@ -176,6 +191,8 @@ export const AgentWorkerEventSchema = Type.Union([
       code: Type.String(),
       message: Type.String(),
       failureDiagnostic: Type.Optional(ChatFailureDiagnosticSchema),
+      /** Trusted host outcome replacing an unaccepted generated conclusion. */
+      outcomeText: Type.Optional(Type.String({ maxLength: 2000 })),
     },
     { additionalProperties: false },
   ),

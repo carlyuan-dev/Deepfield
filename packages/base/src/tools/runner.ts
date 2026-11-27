@@ -228,7 +228,7 @@ export class ToolRunner {
         const outcome = await withTrace(traceSpan?.context, () => runAttempt({
           definition,
           input,
-          context: Object.freeze({ ...scope, markBudgetConsumed }),
+          context: Object.freeze({ ...scope, executionId, markBudgetConsumed }),
           controller: internal,
           remainingMs: deadline - this.#clock.now(),
           attempts,

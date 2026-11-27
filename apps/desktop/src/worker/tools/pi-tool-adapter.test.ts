@@ -379,3 +379,22 @@ smoke("deepseek tool calling smoke (opt-in, offline echo_probe)", () => {
     expect(audit.records.some((record) => record.kind === "finish")).toBe(true);
   }, 30000);
 });
+
+it('uses code-only recovery copy after the audited failure and preserves safe failure fields', async () => {
+  const registry = new ToolRegistry();
+  const received: unknown[][] = [];
+  registry.register({ ...lookupFactDefinition(async () => { throw new ToolExecutionError('invalid_input', { secret: 'sk-secret-cause' }); }), model: {
+    formatOutput: output => output.fact,
+    formatFailure: (...args) => { received.push(args); return args[0] === 'invalid_input' ? 'Supply a subject string; example: {"subject":"topic"}.' : undefined; },
+  } });
+  const audit = new FakeAuditSink();
+  const tools = createPiAgentTools(registry, makeRunner(registry, audit), context());
+  let message = '';
+  try { await tools[0]!.execute('recover', { subject: 'sk-secret-input' }); }
+  catch (error) { message = (error as Error).message; }
+  expect(received).toEqual([['invalid_input']]);
+  const failure = JSON.parse(message.slice('tool_failed '.length));
+  expect(failure).toMatchObject({ code: 'invalid_input', message: 'invalid tool input', attempts: 1, retryable: false, budgetConsumed: true, instruction: expect.stringContaining('example') });
+  expect(message).not.toContain('sk-secret');
+  expect(audit.records.at(-1)).toMatchObject({ kind: 'finish', record: { status: 'failed', durationMs: expect.any(Number) } });
+});

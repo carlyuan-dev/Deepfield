@@ -242,7 +242,7 @@ describe("pi chat agent", () => {
     ]);
     const input = request();
     input.toolAccess.maxAgentTurns = 2;
-    const result = await capture(createPiChatAgent(recording.runtime, [{ name: 'lookup', label: '查询', description: '查询日期', parameters: Type.Object({}), execute }]), undefined, input);
+    const result = await capture(createPiChatAgent(recording.runtime, [{ name: 'lookup', label: '查询', description: '查询日期', parameters: Type.Object({}), execute }], undefined, {}, createToolRuntime({ audit: new FakeAuditSink() })), undefined, input);
     expect(result.error).toBeUndefined();
     expect(recording.requests).toHaveLength(2);
     expect(execute).toHaveBeenCalledTimes(1);
@@ -2307,12 +2307,12 @@ it("keeps Coding budget reminders at the request tail without changing the cache
   const recording = makeRecordingInstalledPiRuntime([
     ...Array.from({ length: 23 }, (_, i) => assistant("", { content: [{ type: "toolCall", id: `probe-${i}`, name: "lookup", arguments: { index: i } }], stopReason: "toolUse" })),
     assistant("done"),
-    assistant("Checked: done"),
+    assistant("", { content: [{ type: "toolCall", id: "submit", name: "finish_coding", arguments: { summary: "Checked: done" } }], stopReason: "toolUse" }),
   ]);
   const input = request();
   input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
   input.toolAccess.maxAgentTurns = 32;
-  const result = await capture(createPiChatAgent(recording.runtime, [{ name: "lookup", label: "lookup", description: "lookup", parameters: Type.Object({ index: Type.Number() }), execute: async () => ({ content: [{ type: "text" as const, text: "checked" }], details: {} }) }]), undefined, input);
+  const result = await capture(createPiChatAgent(recording.runtime, [{ name: "lookup", label: "lookup", description: "lookup", parameters: Type.Object({ index: Type.Number() }), execute: async () => ({ content: [{ type: "text" as const, text: "checked" }], details: {} }) }], undefined, {}, createToolRuntime({ audit: new FakeAuditSink(), codingHost: { request: async () => { throw new Error("unexpected coding host request"); } } })), undefined, input);
   expect(result.error).toBeUndefined();
   expect(recording.requests).toHaveLength(25);
   expect(messageText(recording.requests[0]!.messages.at(-1)!)).toContain("剩余 31 个决策轮，可用于执行工具或完成提交");
@@ -2333,39 +2333,112 @@ it("keeps Coding budget guidance out of ordinary Chat", async () => {
 });
 
 
-it("gives an early Coding stop one bounded self-check and continues the same tool loop", async () => {
+it("gives an early Coding stop one bounded submission reminder and continues the same tool loop", async () => {
   const execute = vi.fn(async () => ({ content: [{ type: "text" as const, text: "changed and verified" }], details: {} }));
   const recording = makeRecordingInstalledPiRuntime([
     assistant("继续实施修复。"),
     assistant("", { content: [{ type: "toolCall", id: "fix", name: "fix", arguments: {} }], stopReason: "toolUse" }),
-    assistant("修复完成，验证通过。"),
+    assistant("", { content: [{ type: "toolCall", id: "submit", name: "finish_coding", arguments: { summary: "修复完成，验证通过。" } }], stopReason: "toolUse" }),
   ]);
   const input = request();
   input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
   input.toolAccess.maxAgentTurns = 6;
-  const result = await capture(createPiChatAgent(recording.runtime, [{ name: "fix", label: "fix", description: "fix", parameters: Type.Object({}), execute }]), undefined, input);
+  const result = await capture(createPiChatAgent(recording.runtime, [{ name: "fix", label: "fix", description: "fix", parameters: Type.Object({}), execute }], undefined, {}, createToolRuntime({ audit: new FakeAuditSink(), codingHost: { request: async () => { throw new Error("unexpected coding host request"); } } })), undefined, input);
   expect(result.error).toBeUndefined();
   expect(execute).toHaveBeenCalledTimes(1);
   expect(recording.requests).toHaveLength(3);
-  expect(recording.requests[1]!.messages.some(m => JSON.stringify(m.content).includes("宿主完成性自检"))).toBe(true);
+  expect(recording.requests[1]!.messages.some(m => JSON.stringify(m.content).includes("宿主提交协议提示"))).toBe(true);
   expect(result.events.at(-1)).toMatchObject({ type: "completed", text: "修复完成，验证通过。" });
 });
 
 it("accepts a checked no-change result without repeatedly extending Coding or inventing writes", async () => {
-  const recording = makeRecordingInstalledPiRuntime([assistant("无需修改。"), assistant("检查完毕，现有实现满足要求，无需修改。")]);
+  const recording = makeRecordingInstalledPiRuntime([assistant("无需修改。"), assistant("", { content: [{ type: "toolCall", id: "submit", name: "finish_coding", arguments: { summary: "检查完毕，现有实现满足要求，无需修改。" } }], stopReason: "toolUse" })]);
   const input = request();
   input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
-  const result = await capture(createPiChatAgent(recording.runtime), undefined, input);
+  const result = await capture(createPiChatAgent(recording.runtime, [], undefined, {}, createToolRuntime({ audit: new FakeAuditSink(), codingHost: { request: async () => { throw new Error("unexpected coding host request"); } } })), undefined, input);
   expect(result.error).toBeUndefined();
   expect(recording.requests).toHaveLength(2);
 });
 
-it("does not add a Coding self-check after the reserved budget boundary", async () => {
+it("does not add a Coding submission reminder after the reserved budget boundary", async () => {
   const recording = makeRecordingInstalledPiRuntime([assistant("预算已结束，未完成。")]);
   const input = request();
   input.context.coding = { workspaceId: "w", generation: "g", name: "project", editable: true };
   input.toolAccess.maxAgentTurns = 1;
   await capture(createPiChatAgent(recording.runtime), undefined, input);
   expect(recording.requests).toHaveLength(1);
-  expect(JSON.stringify(recording.requests[0]!.messages)).not.toContain("宿主完成性自检");
+  expect(JSON.stringify(recording.requests[0]!.messages)).not.toContain("宿主提交协议提示");
+});
+
+
+const nativeBudgetModel = { ...request().llm!, provider: 'openai' as const, baseUrl: 'https://api.openai.com/v1', modelId: 'gpt-6.1-sol' };
+it.each([
+  ['official OpenAI', nativeBudgetModel, 'editable', true],
+  ['DeepSeek', request().llm!, 'editable', false],
+  ['Qwen', { ...nativeBudgetModel, provider: 'qwen' as const, modelId: 'qwen3-max', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' }, 'editable', false],
+  ['proxy', { ...nativeBudgetModel, baseUrl: 'https://proxy.example/v1' }, 'editable', false],
+  ['older OpenAI', { ...nativeBudgetModel, modelId: 'gpt-4.1' }, 'editable', false],
+  ['read-only OpenAI', nativeBudgetModel, 'readonly', false],
+  ['ordinary OpenAI', nativeBudgetModel, 'ordinary', false],
+] as const)('keeps budget rules stable with provider boundary: %s', async (_label, llm, mode, sparse) => {
+  const recording = makeRecordingInstalledPiRuntime([
+    ...Array.from({ length: 6 }, (_, index) => assistant('', { content: [{ type: 'toolCall', id: `budget-probe-${index}`, name: 'lookup', arguments: { index } }], stopReason: 'toolUse' })),
+    assistant('No changes needed.'),
+    ...(mode === 'editable' ? [assistant('', { content: [{ type: 'toolCall', id: 'budget-submit', name: 'finish_coding', arguments: { summary: 'Checked; no changes needed.' } }], stopReason: 'toolUse' })] : []),
+  ]);
+  const input = request();
+  input.llm = llm;
+  if (mode !== 'ordinary') input.context.coding = { workspaceId: 'w', generation: 'g', name: 'project', editable: mode === 'editable' };
+  input.toolAccess.maxAgentTurns = 14;
+  const result = await capture(createPiChatAgent(recording.runtime, [{ name: 'lookup', label: 'lookup', description: 'lookup', parameters: Type.Object({ index: Type.Number() }), execute: async () => ({ content: [{ type: 'text' as const, text: 'checked' }], details: {} }) }], undefined, {}, createToolRuntime({ audit: new FakeAuditSink(), codingHost: { request: async () => { throw new Error('unexpected coding host request'); } } })), undefined, input);
+  expect(result.error).toBeUndefined();
+  expect(recording.requests).toHaveLength(mode === 'editable' ? 8 : 7);
+  for (const [index, sent] of recording.requests.entries()) {
+    const remaining = 13 - index;
+    const notices = sent.messages.filter(message => JSON.stringify(message.content).includes('代码任务预算'));
+    const present = mode === 'editable';
+    expect(notices).toHaveLength(present ? 1 : 0);
+    if (present && !sparse) {
+      expect(JSON.stringify(notices[0]!.content)).toContain(`剩余 ${remaining} 个决策轮`);
+      expect(sent.messages.at(-1)).toBe(notices[0]);
+      expect(JSON.stringify(notices[0]!.content).includes('有验证缺口时优先处理影响目标的检查与失败')).toBe(remaining <= 8);
+    }
+    expect(sent.systemPrompt).toBe(recording.requests[0]!.systemPrompt);
+    if (sparse) {
+      expect(sent.systemPrompt).not.toContain('代码任务预算');
+      expect(notices[0]!.role).toBe('user');
+      expect(JSON.stringify(notices[0]!.content)).toContain('本请求最多 13 个决策轮');
+      expect(notices[0]!.content).toEqual(recording.requests[0]!.messages.find(message => JSON.stringify(message.content).includes('代码任务预算'))!.content);
+      const taskIndex = sent.messages.findIndex(message => message.role === 'user' && JSON.stringify(message.content).includes(input.prompt));
+      expect(sent.messages[taskIndex - 1]).toEqual(notices[0]);
+      if (index > 0) {
+        const prior = recording.requests[index - 1]!.messages;
+        expect(sent.messages.slice(0, prior.length)).toEqual(prior);
+      }
+    } else expect(sent.systemPrompt).not.toContain('代码任务预算');
+  }
+  if (mode === 'editable') {
+    expect(JSON.stringify(recording.requests[7]!.messages)).toContain('宿主提交协议提示');
+    expect(result.events.at(-1)).toMatchObject({ type: 'completed', text: 'Checked; no changes needed.' });
+  }
+});
+
+it('keeps the native OpenAI hard Coding budget and reserved tool-free termination', async () => {
+  let executions = 0;
+  const recording = makeRecordingInstalledPiRuntime([
+    ...Array.from({ length: 11 }, (_, index) => assistant('', { content: [{ type: 'toolCall', id: `hard-budget-${index}`, name: 'lookup', arguments: { index } }], stopReason: 'toolUse' })),
+    assistant('Budget exhausted; no candidate submitted.'),
+  ]);
+  const input = request();
+  input.llm = nativeBudgetModel;
+  input.context.coding = { workspaceId: 'w', generation: 'g', name: 'project', editable: true };
+  input.toolAccess.maxAgentTurns = 12;
+  const result = await capture(createPiChatAgent(recording.runtime, [{ name: 'lookup', label: 'lookup', description: 'lookup', parameters: Type.Object({ index: Type.Number() }), execute: async () => { executions++; return { content: [{ type: 'text' as const, text: 'checked' }], details: {} }; } }]), undefined, input);
+  expect(recording.requests).toHaveLength(12);
+  expect(executions).toBe(11);
+  expect(recording.requests[11]!.tools).toEqual([]);
+  expect(recording.requests[11]!.toolChoice).toBe('none');
+  expect(recording.requests[11]!.messages.filter(message => JSON.stringify(message.content).includes('代码任务预算'))).toHaveLength(1);
+  expect(result.error).toBeDefined();
+  expect(result.events.some(event => event.type === 'completed')).toBe(false);
 });

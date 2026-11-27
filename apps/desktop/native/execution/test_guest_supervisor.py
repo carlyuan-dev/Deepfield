@@ -14,6 +14,24 @@ supervisor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(supervisor)
 
 
+class CommandEnvironmentTests(unittest.TestCase):
+    def test_commands_receive_a_utf8_locale_without_inheriting_host_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            group = Path(directory)
+            (group / 'work').mkdir()
+            captured = {}
+
+            def capture(*args, **kwargs):
+                captured.update(kwargs['env'])
+                raise RuntimeError('command-environment-captured')
+
+            with patch.object(supervisor, 'CG', group), patch.object(supervisor.subprocess, 'Popen', capture), patch.dict(supervisor.os.environ, {'PRIVATE_HOST_VALUE': 'must-not-leak'}):
+                with self.assertRaisesRegex(RuntimeError, 'command-environment-captured'):
+                    supervisor.execute({'command': 'inspect unicode arguments'}, 1, preparing=True)
+            self.assertEqual(captured['LANG'], 'C.UTF-8')
+            self.assertNotIn('PRIVATE_HOST_VALUE', captured)
+
+
 class ReadonlyProbeTests(unittest.TestCase):
     def test_workload_symlink_does_not_truncate_trusted_target(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -35,6 +53,26 @@ class ReadonlyProbeTests(unittest.TestCase):
 
 
 class InteractiveFileTests(unittest.TestCase):
+    def test_streamed_checkpoint_returns_small_confirmation_after_large_manifest(self):
+        # A legal paged tree can exceed the ordinary reply-frame limit.
+        segment = 'segment' * 34
+        parents = [dict(path='/'.join([segment] * depth), kind='directory', mode=0o755, bytes=0) for depth in range(1, 10)]
+        leaves = [dict(path=(segment + '/') * 9 + str(index), kind='directory', mode=0o755, bytes=0) for index in range(4000)]
+        entries = sorted(parents + leaves, key=lambda entry: entry['path'].encode())
+        tree = dict(revision=0, entries=entries, digest=supervisor.tree_digest(entries))
+        self.assertGreater(len(json.dumps(tree)), 8 * 1024 * 1024)
+        frames = [dict(version=1, **supervisor.identity, sequence=1, operationId='checkpoint', operation='checkpoint'),
+                  dict(version=1, **supervisor.identity, sequence=2, operationId='close', operation='close')]
+        output = io.StringIO()
+        with patch.object(supervisor, 'stop_group'), patch.object(supervisor, 'workspace_checkpoint', return_value=tree), \
+             patch.object(supervisor, 'send_workspace') as transfer, redirect_stdout(output):
+            supervisor.interactive(io.BytesIO(('\n'.join(map(json.dumps, frames)) + '\n').encode()), streamed=True)
+        transfer.assert_called_once()
+        self.assertEqual(transfer.call_args.args[1], tree)
+        reply = json.loads(output.getvalue())
+        self.assertEqual(reply['result'], dict(revision=0, digest=tree['digest']))
+        self.assertLess(len(output.getvalue()), 1024)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)

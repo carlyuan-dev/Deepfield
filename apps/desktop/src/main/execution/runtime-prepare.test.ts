@@ -20,6 +20,25 @@ beforeAll(async () => {
   prepared = join(root, 'prepared');
   await run(helper, ['prepare', '--component-bundle', bundle, '--runtime-root', prepared], { timeout: 120_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } });
 }, 120_000);
+
+test.skipIf(!helper || !bundle || !kernel)('unknown slot remains blocked in the same boot and a previous-boot owner can be reclaimed', async () => {
+  const request = join(root, 'slot-request.json');
+  const owner = join(root, 'execution-slots/slot-0/owner.json');
+  await writeFile(request, JSON.stringify({ version: 1, runId: 'slot-recovery', generation: randomUUID(), files: [], commands: [] }) + '\n');
+  const args = ['--runtime-root', prepared, '--kernel', kernel!, '--supervisor', join(process.cwd(), 'apps/desktop/native/execution/guest-supervisor.py'), '--request', request];
+  await run(helper!, args, { timeout: 60_000 });
+  const stopped = JSON.parse(await readFile(owner, 'utf8'));
+  expect(stopped.state).toBe('stopped');
+  expect(stopped.bootId).toMatch(/^[a-f0-9-]{36}$/i);
+  try {
+    await writeFile(owner, JSON.stringify({ ...stopped, state: 'running' }));
+    await expect(run(helper!, args, { timeout: 10_000 })).rejects.toMatchObject({ stderr: expect.stringContaining('execution_runtime_blocked') });
+    // Simulated record from an earlier boot, not an assertion that the OS rebooted.
+    await writeFile(owner, JSON.stringify({ ...stopped, state: 'running', bootId: randomUUID() }));
+    await run(helper!, args, { timeout: 60_000 });
+    expect(JSON.parse(await readFile(owner, 'utf8'))).toMatchObject({ state: 'stopped', bootId: stopped.bootId });
+  } finally { await writeFile(owner, JSON.stringify(stopped)); }
+}, 120_000);
 afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
 async function validate(target: string) {
   return run(helper!, ['prepare', '--component-bundle', bundle!, '--runtime-root', target, '--validate-only'], { timeout: 120_000, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } });
@@ -50,7 +69,7 @@ native('installed validation rejects same-size corruption of a pinned image laye
   const damaged = join(root, 'damaged');
   await cp(prepared, damaged, { recursive: true });
   const blobs = join(damaged, 'content', 'blobs', 'sha256');
-  const manifest = JSON.parse(await readFile(join(blobs, '2be3efe0de144489e9e1837c363e1015aca05d9a7b8bffbedc9c6a0be4aebdb9'), 'utf8'));
+  const manifest = JSON.parse(await readFile(join(blobs, 'c8feed4347872ed2ce160057990e6d6448a6c64f0f46b6a4f755e0eafa39174a'), 'utf8'));
   const layer = join(blobs, manifest.layers[0].digest.slice(7));
   const file = await open(layer, 'r+');
   try { await file.write(Buffer.from('!'), 0, 1, 0); } finally { await file.close(); }
@@ -94,11 +113,10 @@ test.skipIf(!helper || !bundle || !kernel)('a live Run helper excludes repair an
     stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin' },
   });
   const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
-  child.stdout.resume(); child.stderr.resume();
+  let diagnostic = '';
+  child.stdout.resume(); child.stderr.on('data', chunk => { diagnostic += chunk.toString(); });
   try {
-    await vi.waitFor(async () => {
-      await expect(validate(prepared)).rejects.toMatchObject({ stderr: expect.stringContaining('execution_runtime_busy') });
-    }, { timeout: 10_000, interval: 50 });
+    await vi.waitFor(() => { expect(diagnostic).toContain('"kind":"hostRuntimeReady"'); }, { timeout: 10_000, interval: 50 });
     const before = await snapshot(join(prepared, 'content'));
     await expect(run(helper!, ['prepare', '--repair', '--component-bundle', bundle!, '--runtime-root', prepared])).rejects.toMatchObject({ stderr: expect.stringContaining('execution_runtime_busy') });
     await expect(run(helper!, ['--interactive', '--runtime-root', prepared, '--kernel', kernel!, '--supervisor', supervisor])).rejects.toMatchObject({ stderr: expect.stringContaining('execution_runtime_busy') });

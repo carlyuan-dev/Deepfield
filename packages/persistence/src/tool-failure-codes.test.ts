@@ -25,7 +25,7 @@ it("persists Coding failures and an independent successful retry across database
   const path = join(directory, "audit.sqlite");
   let db = openDatabase(path);
   const codes = [
-    "version_conflict", "execution_unavailable", "execution_unknown", "execution_limit",
+    "version_conflict", "execution_unavailable", "execution_busy", "execution_unknown", "execution_limit",
     "edit_not_found", "edit_ambiguous", "edit_overlap", "file_not_found", "file_changed", "scope_closed",
   ];
   const startedAt = "2026-11-12T00:00:00.000Z";

@@ -24,14 +24,41 @@ afterEach(async () => {
 });
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
+it.runIf(Boolean(helperPath))('reviews a v2 candidate, preserves its mode and retains unresolved Apply pins until recovery', async () => {
+  const value = await fixture({ 'a.txt': 'old text' }, { 'a.txt': 'verified candidate text' }, { 'a.txt': 0o750 }, [], true);
+  const { readFrozenChangePage } = await import('./apply.js');
+  expect(await readFrozenChangePage(value.snapshot, value.options.changeSet, 'a.txt', 'after', 0)).toMatchObject({ text: 'verified candidate text', bytes: 23 });
+  value.options.testing = { pause: { phase: 'after_commit', index: 0 }, checkpoint: (event, control) => {
+    if (event.phase === 'after_commit' && event.index === 0) control.crash();
+  } };
+  expect((await applyFrozenCodingChanges(value.options)).status).toBe('unknown');
+  const references = join(value.snapshot.storagePath, 'workspace-content/references');
+  const owners = async () => Promise.all((await readdir(references)).map(async name => JSON.parse(await readFile(join(references, name), 'utf8')).owner.kind));
+  expect(await owners()).toContain('apply');
+  expect((await value.reconcile())?.status).toBe('applied');
+  expect(await owners()).toEqual(['candidate']);
+  expect(await readFile(join(value.source, 'a.txt'), 'utf8')).toBe('verified candidate text');
+  expect((await stat(join(value.source, 'a.txt'))).mode & 0o777).toBe(0o750);
+});
+
+it.runIf(Boolean(helperPath))('retains all 101 text changes for review and rejects writeback without applying a prefix', async () => {
+  const before = Object.fromEntries(Array.from({ length: 101 }, (_, index) => [`f${index}.txt`, 'old']));
+  const after = Object.fromEntries(Object.keys(before).map(path => [path, 'new']));
+  const value = await fixture(before, after);
+  expect(value.options.changeSet.changes).toHaveLength(101);
+  await expect(applyFrozenCodingChanges(value.options)).rejects.toThrow('apply_change_limit');
+  for (const path of Object.keys(before)) expect(await readFile(join(value.source, path), 'utf8')).toBe('old');
+});
+
 async function fixture(before: Record<string, string> = { 'src/main.py': 'before fixture 17\n', 'delete.txt': 'delete fixture 29\n', 'keep.txt': 'unchanged fixture 43\n' },
-  after: Record<string, string> = { 'src/main.py': 'after fixture 53\n', 'new/deep/script.py': 'print(61)\n', 'keep.txt': 'unchanged fixture 43\n' }, modes: Record<string, number> = {}, publicResourceGrants: PublicResourceGrant[] = []) {
+  after: Record<string, string> = { 'src/main.py': 'after fixture 53\n', 'new/deep/script.py': 'print(61)\n', 'keep.txt': 'unchanged fixture 43\n' }, modes: Record<string, number> = {}, publicResourceGrants: PublicResourceGrant[] = [], v2 = false, candidateModes: Record<string, number> = {}, links: Record<string, string> = {}, generatedLinks: Record<string, string> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'coding-apply-')); roots.push(root);
   const source = join(root, 'source'), privateRoot = join(root, 'private'), storage = join(root, 'apply');
   for (const path of [source, privateRoot, storage]) await mkdir(path, { mode: 0o700 });
   for (const [path, text] of Object.entries(before)) { await mkdir(join(source, path, '..'), { recursive: true }); await writeFile(join(source, path), text); }
   if (before['src/main.py']) await chmod(join(source, 'src/main.py'), 0o750);
   for (const [path, mode] of Object.entries(modes)) await chmod(join(source, path), mode);
+  for (const [path, target] of Object.entries(links)) await symlink(target, join(source, path));
   const snapshot = await prepareWorkspaceSnapshot({ source, storage: privateRoot, forbiddenRoots: [], publicResourceGrants });
   const entries = Object.entries(after);
   const files = entries.map(([path, text]) => ({ path, type: 'file', bytes: Buffer.byteLength(text), sha256: sha(text) }));
@@ -39,7 +66,38 @@ async function fixture(before: Record<string, string> = { 'src/main.py': 'before
     read: async function* (index) { yield Buffer.from(entries[index]![1]); },
   });
   const runId = randomUUID(), generation = randomUUID();
-  const artifact = await freezeGuestExport({ ...received, runId, generation, commands: [] }, async () => ({ runId, generation, state: 'stopped' }));
+  let workspace: import('../execution/workspace-checkpoint.js').WorkspaceCheckpoint | undefined;
+  let contentReference: import('../execution/workspace-content-store.js').WorkspaceReference | undefined;
+  if (v2) {
+    const { WorkspaceContentStore } = await import('../execution/workspace-content-store.js');
+    const { workspaceDigest } = await import('../execution/workspace-checkpoint.js');
+    const store = new WorkspaceContentStore(snapshot.storagePath); await store.initialize();
+    const rows: import('../execution/workspace-checkpoint.js').WorkspaceEntry[] = [];
+    for (const [path, text] of entries) {
+      for (let parent = path.lastIndexOf('/'); parent > 0; parent = path.lastIndexOf('/', parent - 1)) {
+        const name = path.slice(0, parent);
+        if (!rows.some(row => row.path === name)) rows.push({ path: name, kind: 'directory', bytes: 0, mode: 0o755 });
+      }
+      const row = { path, kind: 'file' as const, bytes: Buffer.byteLength(text), sha256: sha(text), mode: candidateModes[path] ?? snapshot.files.find(file => file.path === path)?.mode ?? 0o644 };
+      rows.push(row); await store.put(row, (async function* () { yield Buffer.from(text); })());
+    }
+    rows.push(...Object.entries(links).map(([path, target]) => ({ path, target, kind: 'symlink' as const, mode: 0o777, bytes: 0 })));
+    workspace = { revision: 1, entries: rows, digest: workspaceDigest(rows) };
+    contentReference = await store.pin(workspace, { kind: 'candidate', id: 'frozen', generation });
+  }
+  let delivery: import('../execution/workspace-delivery.js').WorkspaceDeliveryReceipt | undefined;
+  if (workspace && Object.keys(generatedLinks).length) {
+    const { snapshotWorkspaceSource } = await import('./workspace-source.js');
+    const { workspaceDigest } = await import('../execution/workspace-checkpoint.js');
+    const initial = snapshotWorkspaceSource(snapshot, new AbortController().signal).manifest;
+    const runtime = [...workspace.entries.map(row => ({ path: row.path, kind: row.kind, bytes: row.bytes,
+      ...(row.kind === 'symlink' ? { target: row.target } : {}), mode: row.mode })),
+      ...Object.entries(generatedLinks).map(([path, target]) => ({ path, kind: 'symlink' as const, bytes: 0, target, mode: 0o777 }))]
+      .sort((a,b) => Buffer.compare(Buffer.from(a.path),Buffer.from(b.path)));
+    delivery = { version: 1, runId, generation, operationId: 'final-close', revision: workspace.revision,
+      baselineDigest: workspaceDigest(initial.entries), projectionDigest: workspace.digest, metadataDigest: sha(JSON.stringify(runtime)), entries: runtime };
+  }
+  const artifact = await freezeGuestExport({ ...received, runId, generation, commands: [], ...(delivery ? { delivery } : {}), ...(workspace && contentReference ? { workspace, contentReference } : {}) }, async () => ({ runId, generation, state: 'stopped' }));
   const terminal: InteractiveTerminal = { runId, generation, status: 'completed', stop: 'stopped', storagePath: privateRoot, artifact };
   await writeFile(join(snapshot.storagePath, 'execution-result.json'), JSON.stringify(terminal), { mode: 0o600 });
   const changeSet = await buildCodingChangeSet(snapshot, terminal);
@@ -354,4 +412,68 @@ it.runIf(Boolean(helperPath || productionHelperPath))('applies the reviewed sour
   await expect(lstat(join(value.source,'src/__pycache__'))).rejects.toMatchObject({code:'ENOENT'});
   const cache=value.terminal.artifact!.files.find(file=>file.path.endsWith('nodeids'))!;
   expect(await readFile(join(value.terminal.artifact!.storagePath,cache.object),'utf8')).toBe('["test"]');
+});
+
+it('excludes executable-bit changes while retaining ordinary edits and deletion of existing scripts', async () => {
+  const value = await fixture(
+    {'mode-only':'same', 'content-and-mode':'old', 'script':'old script', 'remove-script':'remove', 'ordinary':'old ordinary'},
+    {'mode-only':'same', 'content-and-mode':'new', 'script':'new script', 'new-script':'new executable', 'ordinary':'new ordinary', '.pytest_cache/helper':'generated', '.env':'protected'},
+    {'script':0o755, 'remove-script':0o755, 'ordinary':0o664}, [], true,
+    {'mode-only':0o755, 'content-and-mode':0o755, 'new-script':0o755, 'ordinary':0o600, '.pytest_cache/helper':0o755, '.env':0o755});
+  expect(value.options.changeSet.excluded).toEqual([
+    {path:'.env',reason:'protected'}, {path:'.pytest_cache/helper',reason:'generated_cache'},
+    {path:'content-and-mode',reason:'permissions'}, {path:'mode-only',reason:'permissions'}, {path:'new-script',reason:'permissions'},
+  ]);
+  expect(value.options.changeSet.changes.map(row=>row.path)).toEqual(['ordinary','remove-script','script']);
+  expect(value.options.changeSet.changes.find(row=>row.path==='ordinary')?.afterMode).toBe(0o664);
+  if (helperPath) {
+    expect((await applyFrozenCodingChanges(value.options)).status).toBe('applied');
+    expect(await readFile(join(value.source,'content-and-mode'),'utf8')).toBe('old');
+    expect((await stat(join(value.source,'mode-only'))).mode & 0o111).toBe(0);
+    await expect(lstat(join(value.source,'new-script'))).rejects.toMatchObject({code:'ENOENT'});
+    expect(await readFile(join(value.source,'script'),'utf8')).toBe('new script');
+    expect((await stat(join(value.source,'script'))).mode & 0o777).toBe(0o755);
+    expect((await stat(join(value.source,'ordinary'))).mode & 0o777).toBe(0o664);
+    await expect(lstat(join(value.source,'remove-script'))).rejects.toMatchObject({code:'ENOENT'});
+  }
+});
+
+
+it.runIf(Boolean(helperPath))('applies target edits through real paths and detects a retargeted baseline alias', async () => {
+  const value = await fixture({ 'a': 'old', 'b': 'other' }, { 'a': 'new', 'b': 'other' }, {}, [], true, {}, { alias: 'a' });
+  expect((await applyFrozenCodingChanges(value.options)).status).toBe('applied');
+  expect(await readFile(join(value.source, 'alias'), 'utf8')).toBe('new');
+  const conflict = await fixture({ 'a': 'old', 'b': 'other' }, { 'a': 'new', 'b': 'other' }, {}, [], true, {}, { alias: 'a' });
+  await rm(join(conflict.source, 'alias')); await symlink('b', join(conflict.source, 'alias'));
+  expect((await applyFrozenCodingChanges(conflict.options)).status).toBe('conflict');
+  expect(await readFile(join(conflict.source, 'a'), 'utf8')).toBe('old');
+});
+
+it('freezes and revalidates new-link exclusions, and binds their target data to the approved revision', async () => {
+  const value = await fixture({ 'source.py': 'before' }, { 'source.py': 'after', 'new.py': 'new source' }, {}, [], true, {}, {}, { absolute: '/private/secret', dangling: 'missing' });
+  const { readFrozenChangePage } = await import('./apply.js');
+  expect(value.options.changeSet.changes.map(row => row.path)).toEqual(['new.py', 'source.py']);
+  expect(value.options.changeSet.excluded).toEqual([{ path: 'absolute', reason: 'unsupported_symlink' }, { path: 'dangling', reason: 'unsupported_symlink' }]);
+  const artifact = value.terminal.artifact!;
+  const metadata = JSON.parse(await readFile(join(artifact.storagePath, 'manifest.json'), 'utf8'));
+  expect(metadata.delivery).toEqual(artifact.delivery);
+  expect(await readFrozenChangePage(value.snapshot, value.options.changeSet, 'source.py', 'after', 0)).toMatchObject({ text: 'after' });
+  const originalRevision = value.options.changeSet.revision;
+  artifact.delivery!.entries[0]!.target = '/different-target';
+  artifact.delivery!.metadataDigest = sha(JSON.stringify(artifact.delivery!.entries));
+  expect((await buildCodingChangeSet(value.snapshot, value.terminal)).revision).not.toBe(originalRevision);
+  // Changing only the owner record cannot change the immutable receipt.
+  await writeFile(join(value.snapshot.storagePath, 'execution-result.json'), JSON.stringify(value.terminal));
+  await expect(readFrozenChangePage(value.snapshot, value.options.changeSet, 'source.py', 'after', 0)).rejects.toThrow('apply_candidate_changed');
+  expect(await readFile(join(value.source, 'source.py'), 'utf8')).toBe('before');
+});
+
+it('retains a new-link-only review and rejects empty source Apply before helper dispatch', async () => {
+  const value = await fixture({ 'source.py': 'same' }, { 'source.py': 'same' }, {}, [], true, {}, {}, { output: '/private/do-not-read' });
+  expect(value.options.changeSet.changes).toEqual([]);
+  expect(value.options.changeSet.excluded).toEqual([{ path: 'output', reason: 'unsupported_symlink' }]);
+  value.options.helperPath = '/must-not-be-dispatched';
+  await expect(applyFrozenCodingChanges(value.options)).rejects.toThrow('apply_no_source_changes');
+  expect(await readFile(join(value.source, 'source.py'), 'utf8')).toBe('same');
+  await expect(lstat(join(value.source, 'output'))).rejects.toMatchObject({ code: 'ENOENT' });
 });

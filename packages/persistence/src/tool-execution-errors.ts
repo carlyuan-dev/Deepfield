@@ -16,6 +16,7 @@ export class ToolExecutionError extends Error {
 export const TOOL_FAILURE_CODES: ReadonlySet<string> = new Set([
   "version_conflict",
   "execution_unavailable",
+  "execution_busy",
   "execution_unknown",
   "execution_limit",
   "edit_not_found",

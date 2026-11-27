@@ -128,6 +128,9 @@ function assertValidDefinition(definition: unknown): asserts definition is ToolD
     ) {
       throw new ToolRegistryError(`tool ${key} model.formatOutput must be a function`);
     }
+    if (d.model.formatFailure !== undefined && typeof d.model.formatFailure !== "function") {
+      throw new ToolRegistryError(`tool ${key} model.formatFailure must be a function`);
+    }
   }
   if (!isTypeBoxSchema(d.inputSchema)) {
     throw new ToolRegistryError(`tool ${key} inputSchema must be a TypeBox schema`);
@@ -180,7 +183,7 @@ function buildSnapshot(definition: ToolDefinition<any, any>): ToolDefinition<any
   };
   const snapshot =
     definition.model !== undefined
-      ? { ...base, model: { formatOutput: definition.model.formatOutput } }
+      ? { ...base, model: { formatOutput: definition.model.formatOutput, ...(definition.model.formatFailure === undefined ? {} : { formatFailure: definition.model.formatFailure }) } }
       : base;
   return deepFreeze(snapshot);
 }

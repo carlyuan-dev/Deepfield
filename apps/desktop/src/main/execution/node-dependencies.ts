@@ -81,7 +81,7 @@ export function validateNodeDependencyLock(packageJson: string, packageLock: str
   return output;
 }
 
-export async function prepareNodeDependencies(options: { files: { path: string; contentBase64: string }[]; cache: string; signal: AbortSignal; remainingBytes?: number; remainingPackages?: number }): Promise<NodeDependencies | undefined> {
+export async function prepareNodeDependencies(options: { files: { path: string; contentBase64: string }[]; sourceSha256?: string; cache: string; signal: AbortSignal; remainingBytes?: number; remainingPackages?: number }): Promise<NodeDependencies | undefined> {
   options.signal.throwIfAborted();
   const manifest = options.files.find(file => file.path === 'package.json');
   const lock = options.files.find(file => file.path === 'package-lock.json');
@@ -117,7 +117,8 @@ export async function prepareNodeDependencies(options: { files: { path: string; 
     downloaded.push({ ...item, contentBase64: data.toString('base64') });
   }
   signal.throwIfAborted(); await pruneDependencyCache(options.cache, undefined, undefined, ['packages'], 'node_dependencies');
-  const sourceSha256 = hash(JSON.stringify(options.files.map(file => [file.path, hash(Buffer.from(file.contentBase64, 'base64'))]).sort()));
+  const sourceSha256 = options.sourceSha256 ?? hash(JSON.stringify(options.files.map(file => [file.path, hash(Buffer.from(file.contentBase64, 'base64'))]).sort()));
+  if (!/^[a-f0-9]{64}$/u.test(sourceSha256)) throw new Error('execution_source_identity');
   const packageSha256 = hash(packageJson), lockSha256 = hash(packageLock);
   return { version: 1, preparationId: hash(JSON.stringify({ sourceSha256, packageSha256, lockSha256, packages })), sourceSha256, packageSha256, lockSha256, packageJson, packageLock, packages: downloaded };
 }

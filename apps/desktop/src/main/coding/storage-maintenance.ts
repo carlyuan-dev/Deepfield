@@ -17,6 +17,16 @@ async function metadata(path: string): Promise<Record<string, unknown>> {
     return JSON.parse(buffer.subarray(0,count).toString('utf8'));
   } finally { await file.close(); }
 }
+/** A durable content owner can outlive the root execution receipt (for
+ * example an unknown child stop or unresolved Apply). Age cannot revoke it. */
+async function hasContentOwners(group: string): Promise<boolean> {
+  const path = join(group, 'workspace-content', 'references');
+  try {
+    const info = await lstat(path);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('coding_cleanup_owners_invalid');
+    return (await readdir(path)).length > 0;
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
 /** Only settled failures expire. Candidate ownership, successful exports and unknown
  * stops remain with their recovery owner; never infer safety from age alone. */
 export async function pruneStoppedCodingScratch(storage: string, now = Date.now()) {
@@ -26,6 +36,7 @@ export async function pruneStoppedCodingScratch(storage: string, now = Date.now(
     try {
       try { await lstat(join(path, 'candidate-owner.json')); continue; }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      if (await hasContentOwners(path)) continue;
       const result = await metadata(join(path, 'execution-result.json'));
       if (result.stop !== 'stopped' || !['failed','cancelled'].includes(String(result.status))) continue;
       const manifest = await metadata(join(path, 'manifest.json'));

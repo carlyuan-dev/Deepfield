@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Value } from "typebox/value";
 import {
+  productSystemPromptBlocks,
   AgentWorkerRequestSchema,
   AgentWorkerEventSchema,
   DEFAULT_DEEPSEEK_MODEL_ID,
@@ -298,3 +299,12 @@ describe("agent worker request schema", () => {
 });
 
 import { CompanyDraftSchema, CreateIndustryResearchItemInputSchema } from "../../../capabilities/company-research/contracts/index.js";
+
+
+it('keeps source positions exact and protects missing, reordered or mismatched system provenance', () => {
+  const blocks = [{ source: 'deepfield.main.chat', text: 'owned' }, { source: 'custom', text: 'protected' }];
+  expect(productSystemPromptBlocks({ systemPrompt: 'owned\nprotected', productSystemPromptBlocks: blocks })).toEqual(blocks);
+  for (const context of [{ systemPrompt: 'owned\nprotected' }, { systemPrompt: 'protected\nowned', productSystemPromptBlocks: blocks }, { systemPrompt: 'owned\nprotected\nCUSTOM', productSystemPromptBlocks: blocks }]) {
+    expect(productSystemPromptBlocks(context)).toEqual([{ source: 'unattributed', text: context.systemPrompt }]);
+  }
+});

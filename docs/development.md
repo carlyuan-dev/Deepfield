@@ -158,3 +158,12 @@ node scripts/execution/stage-bundle.ts out/execution/DeepfieldExecutionProbe <�
 `stage-bundle.ts` 核验执行 helper 签名、内核与 OCI 版本，并构建用于确认写回的 Apply helper；打包器将 `out/execution` 作为应用资源携带。已安装本地 Electron 时可用 `--config.electronDist=node_modules/electron/dist` 复用它完成离线打包。正式发布签名、公证遵循发布流程。
 
 运行镜像通过 `scripts/execution/assemble-runtime.py <Python OCI> <Node OCI> <输出 OCI> --typescript <typescript-5.9.3.tgz>` 离线组装。TypeScript 官方 npm 归档的 SHA-512 在脚本中固定；组装只读归档内容、不执行安装脚本，保留许可证与声明文件。编译器位于 guest 系统目录，通过 `tsc` 使用。生成的运行镜像摘要须同步更新原生准备/启动检查与打包检查；镜像版本更新后使用新的环境存储目录。
+
+基础工具层通过固定锁清单准备，下载仅发生在开发者构建阶段；终端用户使用随包组件。先下载到可复用缓存，再离线追加至上述 OCI：
+
+```sh
+python3 -P scripts/execution/coding-toolchain.py download --cache <工具缓存>
+python3 -P scripts/execution/coding-toolchain.py append --runtime <基础 OCI> --cache <工具缓存> --output <新版 OCI>
+```
+
+追加工具层会生成新的 `runtime-3` 引用及内容摘要，保留旧镜像。准备评测镜像的 `prepareCodingImage` 同样校验这份清单并安装工具，两个对照 Agent 使用同一准备镜像；可传入 `toolchainCache`，默认缓存为 `out/execution/toolchain-cache`。基础工具准备与项目依赖安装分别处理，缺少固定资产时先完成构建缓存，不在模型任务中临时联网安装。

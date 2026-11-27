@@ -25,3 +25,34 @@ it('cleans up when the worker cannot synchronously create its stream', async () 
   await expect(stream.next()).rejects.toThrow('post failed');
   expect(cancelled).toBe(true);
 });
+
+it.each(['agent_error', 'cancelled', 'freeze_error', 'missing_candidate', 'stream_error', 'eof'] as const)('replaces an unaccepted Coding conclusion after %s and keeps failure diagnostics', async mode => {
+  const forwarded: AgentWorkerEvent[] = [];
+  let finished = false;
+  async function* events(): AsyncGenerator<AgentWorkerEvent> {
+    yield { requestId: 'r', type: 'text_delta', delta: '修复完成，验证通过。' };
+    if (mode === 'stream_error') throw new Error('worker disconnected');
+    if (mode === 'eof') return;
+    if (mode === 'agent_error' || mode === 'cancelled') yield { requestId: 'r', type: 'failed', code: mode, message: 'original failure' };
+    else yield { requestId: 'r', type: 'completed', text: '修复完成，验证通过。' };
+  }
+  for await (const event of codingTurnLifecycle(events, async () => {
+    finished = true;
+    if (mode === 'freeze_error') throw new Error('candidate_changed');
+    return false;
+  }, 'r')) {
+    if (event.type === 'failed') expect(finished).toBe(true);
+    forwarded.push(event);
+  }
+  expect(forwarded.some(event => event.type === 'completed')).toBe(false);
+  const failure = forwarded.at(-1);
+  expect(failure).toMatchObject({ type: 'failed', outcomeText: expect.stringContaining('未发布可应用的修改候选') });
+  if (mode === 'cancelled' || mode === 'agent_error') expect(failure).toMatchObject({ code: mode, message: 'original failure' });
+});
+
+it('publishes a normal editable completion only after the current request candidate is accepted', async () => {
+  const forwarded: AgentWorkerEvent[] = [];
+  async function* events(): AsyncGenerator<AgentWorkerEvent> { yield { requestId: 'r', type: 'completed', text: '目标修改及检查完成。' }; }
+  for await (const event of codingTurnLifecycle(events, async successful => successful, 'r')) forwarded.push(event);
+  expect(forwarded).toEqual([{ requestId: 'r', type: 'completed', text: '目标修改及检查完成。' }]);
+});

@@ -41,6 +41,16 @@ const persisted = (id: string, role: "user" | "assistant", content: string): Cha
 });
 
 describe("chat reducer", () => {
+  it("shows the host failure outcome in place of an unaccepted conclusion while retaining useful tool progress", () => {
+    let state = chatReducer(loadedConversation("c1"), { type: "USER_SUBMIT", content: "修复", requestId: "r1" });
+    const send = (event: AgentWorkerEvent) => { state = chatReducer(state, { type: "WORKER_EVENT", conversationId: "c1", event }); };
+    send(event("r1", "text_delta", "正在定位错误。")); send(event("r1", "text_reset"));
+    send({ requestId: "r1", type: "tool_activity", callKey: "check", name: "bash", status: "completed" });
+    send(event("r1", "text_delta", "修复完成。"));
+    send({ requestId: "r1", type: "failed", code: "cancelled", message: "original failure", outcomeText: "本轮已取消，未发布可应用的修改候选。" });
+    expect(visibleMessages(state).at(-1)).toMatchObject({ content: "本轮已取消，未发布可应用的修改候选。", status: "failed", cancelled: true,
+      progressNotes: ["正在定位错误。"], toolActivities: [{ callKey: "check", status: "completed" }] });
+  });
   it("retains streamed process text separately when tools or a collaboration continuation begin", () => {
     let state = chatReducer(loadedConversation("c1"), { type: "USER_SUBMIT", content: "请复核", requestId: "r1" });
     const send = (e: AgentWorkerEvent) => { state = chatReducer(state, { type: "WORKER_EVENT", conversationId: "c1", event: e }); };

@@ -17,7 +17,7 @@ if (!entitlements.includes('com.apple.security.virtualization')) throw new Error
 const digest = createHash('sha256').update(await readFile(kernel)).digest('hex');
 if (digest !== '67bac9f416af4cdc9b151e4ba4962d6515e0ad7acc53816761cf964aa6af6ea0') throw new Error('execution_kernel_mismatch');
 for (const [name, expected] of [
-  ['runtime', 'sha256:2be3efe0de144489e9e1837c363e1015aca05d9a7b8bffbedc9c6a0be4aebdb9'],
+  ['runtime', 'sha256:c8feed4347872ed2ce160057990e6d6448a6c64f0f46b6a4f755e0eafa39174a'],
   ['init', 'sha256:9a96afedb91d48be2b089c97664045acd8832fbe6ccac336876fa93ff58cd7fe'],
 ]) {
   const index = JSON.parse(await readFile(join(bundle, name!, 'index.json'), 'utf8'));

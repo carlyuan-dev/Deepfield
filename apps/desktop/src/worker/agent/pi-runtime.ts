@@ -41,7 +41,7 @@ export interface PiRunDiagnostic {
   outputChars: number;
   stopReason: "stop" | "length" | "tool_use" | "error" | "aborted" | "unknown";
   errorCategory?: PiAgentError["code"];
-  codingCompletionCheck?: { reason: "no_successful_execution"; turn: number; remainingToolDecisionTurns: number };
+  codingCompletionCheck?: { reason: "missing_explicit_submission"; turn: number; remainingToolDecisionTurns: number };
   startedAt: string;
   finishedAt: string;
   durationMs: number;
